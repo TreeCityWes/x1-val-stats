@@ -19,6 +19,8 @@ from datetime import datetime, timezone
 import tempfile
 import shutil
 
+import feed
+
 # Check if running in GitHub Actions
 IN_GITHUB_ACTIONS = os.environ.get('GITHUB_ACTIONS') == 'true'
 
@@ -33,6 +35,14 @@ CACHE_DIR = os.environ.get("CACHE_DIR", ".validator_cache")
 OUTPUT_DIR = os.environ.get("OUTPUT_DIR", "public/data")
 MAX_RETRIES = int(os.environ.get("MAX_RETRIES", "3"))
 RETRY_DELAY = int(os.environ.get("RETRY_DELAY", "5"))
+
+MAX_SLOT_LAG = 150  # About a minute
+
+# What each source fills in, and so what is kept when it fails.
+INFO_FIELDS = ['name', 'website', 'details', 'iconUrl', 'keybaseUsername', 'infoAddress']
+NODE_FIELDS = ['version', 'ipAddress', 'ipAddressCensored', 'gossipPort', 'tpuPort', 'rpcPort', 'featureSet', 'shredVersion']
+SLOT_FIELDS = ['slotsBehind', 'timeBehindSeconds']
+SELF_STAKE_FIELDS = ['selfStake', 'selfStakeStrict']
 
 def run_with_retry(func, *args, retries=3, delay=5, **kwargs):
     """Run a function with retries and exponential backoff."""
@@ -311,8 +321,8 @@ def get_validators_extended() -> Dict[str, Dict]:
         logger.error(f"Error getting extended validator info: {e}")
         raise
 
-    if not validators:
-        raise RuntimeError("the validator call returned no validators")
+    if all(v['delinquent'] for v in validators.values()):
+        raise RuntimeError(f"the validator call returned {len(validators)} validators and none are voting")
     return validators
 
 def get_gossip_nodes() -> Dict[str, Dict]:
@@ -575,11 +585,12 @@ def merge_all_data(
     
     return validator_list
 
-def get_validator_tower_stats(validators: List[Dict], skip_details: bool = False) -> None:
+def get_validator_tower_stats(validators: List[Dict], current_slot: int = 0, skip_details: bool = False) -> None:
     """Get tower statistics for validators.
     
     Args:
         validators: List of validator data dictionaries
+        current_slot: Slot to measure from
         skip_details: If True, skip detailed calculations to improve performance
     """
     if skip_details:
@@ -588,12 +599,6 @@ def get_validator_tower_stats(validators: List[Dict], skip_details: bool = False
         for validator in validators:
             validator['slotsBehind'] = 0
             validator['timeBehindSeconds'] = 0
-        return
-        
-    # Only get current slot once for all validators (expensive operation)
-    current_slot = get_current_slot()
-    if current_slot <= 0:
-        logger.warning("Failed to get current slot, skipping tower statistics")
         return
         
     logger.info(f"Current slot: {current_slot}, calculating tower statistics...")
@@ -605,7 +610,7 @@ def get_validator_tower_stats(validators: List[Dict], skip_details: bool = False
         # Calculate time since last vote if we have lastVote timestamp
         last_vote = validator.get('lastVote', 0)
         if last_vote > 0:
-            slots_behind = current_slot - last_vote
+            slots_behind = max(0, current_slot - last_vote)
             validator['slotsBehind'] = slots_behind
             # Approximate time (assuming 400ms per slot)
             validator['timeBehindSeconds'] = slots_behind * 0.4
@@ -613,14 +618,22 @@ def get_validator_tower_stats(validators: List[Dict], skip_details: bool = False
             validator['slotsBehind'] = 0
             validator['timeBehindSeconds'] = 0
 
-def get_current_slot() -> int:
-    """Get the current slot of the cluster."""
+def get_current_slot(highest_vote: int) -> int:
+    """Get the current slot, or 0 if the reply can't be right.
+
+    Validators have already voted on `highest_vote`, so the chain is at least
+    that far along. A node a moment behind is corrected to it; one further
+    behind, or answering 0, isn't used.
+    """
     try:
-        output = run_solana_command(["slot"])
-        return int(output.strip())
-    except (ValueError, Exception) as e:
+        slot = int(run_solana_command(["slot"]).strip())
+    except Exception as e:
         logger.warning(f"Failed to get current slot: {e}")
         return 0
+    if slot < highest_vote - MAX_SLOT_LAG:
+        logger.warning(f"Ignoring slot {slot}: validators have already voted on {highest_vote}")
+        return 0
+    return max(slot, highest_vote)
 
 def compare_output_files(original_file, new_file):
     """Compare the original and new output files to determine if there are significant changes.
@@ -716,18 +729,6 @@ def compare_output_files(original_file, new_file):
         # If there's an error, assume there are changes to be safe
         return True
 
-def write_json_atomic(path: str, data: Any) -> None:
-    """Write JSON beside the target, then swap it in, so a failure part-way
-    through never leaves a truncated file."""
-    tmp_path = f"{path}.tmp"
-    try:
-        with open(tmp_path, 'w') as f:
-            json.dump(data, f, indent=2)
-        os.replace(tmp_path, path)
-    finally:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
-
 def parse_args():
     """Parse command line arguments."""
     parser = argparse.ArgumentParser(description="Fetch comprehensive validator information from X1 Mainnet")
@@ -765,16 +766,21 @@ def main() -> int:
         return 1
     
     try:
+        output_file = os.path.join(OUTPUT_DIR, 'validators.json')
+        previous = feed.load(output_file)
+
         # Step 1: Get validator info
         logger.info("Fetching validator info...")
-        validator_info_output = run_solana_command(["validator-info", "get"])
-        validator_info = parse_validator_info(validator_info_output)
+        validator_info = get_validator_info()
         logger.info(f"Found {len(validator_info)} validators with info")
         
         # Step 2: Get extended validator data
         logger.info("Fetching extended validator data...")
         validators_extended = get_validators_extended()
         logger.info(f"Found {len(validators_extended)} validators with extended data")
+        if not feed.is_plausible("Validator list", feed.covered(previous['validators'], 'votePubkey'),
+                                 {v['voteAccountPubkey'] for v in validators_extended.values()}):
+            raise RuntimeError("the validator list is suspect")
         
         # Step 3: Get gossip nodes (includes IP addresses)
         logger.info("Fetching gossip node information...")
@@ -800,13 +806,31 @@ def main() -> int:
             leader_schedule
         )
         
-        # Step 7: Get validator tower stats (can be skipped for faster execution)
-        if not IN_GITHUB_ACTIONS and hasattr(args, 'fast') and args.fast:
-            logger.info("Fast mode enabled, skipping detailed tower statistics...")
-            get_validator_tower_stats(validators, skip_details=True)
+        # Step 7: Keep the previous values of any source that failed or fell short
+        now = datetime.now(timezone.utc).isoformat()
+        sources = {}
+        listed = {v['votePubkey'] for v in validators}
+        for source, marker, fields in [
+            ('validatorInfo', 'infoAddress', INFO_FIELDS),
+            ('nodes', 'featureSet', NODE_FIELDS),
+        ]:
+            fresh = feed.is_plausible(source, feed.covered(previous['validators'], marker) & listed,
+                                      feed.covered(validators, marker))
+            if not fresh:
+                feed.keep_previous(validators, previous, fields)
+            sources[source] = feed.source_status(previous, source, fresh, now)
+
+        current_slot = get_current_slot(max(v['lastVote'] for v in validators))
+        if current_slot:
+            fast = not IN_GITHUB_ACTIONS and args.fast
+            get_validator_tower_stats(validators, current_slot, skip_details=fast)
         else:
-            logger.info("Getting validator tower statistics...")
-            get_validator_tower_stats(validators)
+            feed.keep_previous(validators, previous, SLOT_FIELDS)
+        sources['slot'] = feed.source_status(previous, 'slot', bool(current_slot), now)
+
+        # merge_selfstake.py runs next and replaces these if it can.
+        feed.keep_previous(validators, previous, SELF_STAKE_FIELDS)
+        sources['selfStake'] = feed.source_status(previous, 'selfStake', False, now)
         
         # Step 8: Calculate aggregate statistics
         total_stake = sum(v['activatedStake'] for v in validators)
@@ -817,7 +841,7 @@ def main() -> int:
         output_data = {
             'validators': validators,
             'metadata': {
-                'lastUpdated': datetime.now(timezone.utc).isoformat(),
+                'lastUpdated': now,
                 'network': 'X1 Mainnet',
                 'rpcUrl': RPC_URL,
                 'totalValidators': len(validators),
@@ -828,8 +852,9 @@ def main() -> int:
                 'averageCommission': sum(v['commission'] for v in validators) / len(validators) if validators else 0,
                 'averageStake': total_stake / len(validators) if validators else 0,
                 'averageStakeSOL': (total_stake / len(validators) / 1e9) if validators else 0,
-                'dataCollectionTime': datetime.now(timezone.utc).isoformat(),
-                'currentSlot': get_current_slot()
+                'dataCollectionTime': now,
+                'currentSlot': current_slot or previous['metadata'].get('currentSlot', 0),
+                'sources': sources
             },
             'performance': {
                 'averageSkipRate': sum(v['skipRate'] for v in validators) / len(validators) if validators else 0,
@@ -841,13 +866,13 @@ def main() -> int:
             }
         }
         
+        if 'selfStake' in previous['metadata']:
+            output_data['metadata']['selfStake'] = previous['metadata']['selfStake']
+
         # Ensure output directory exists
         os.makedirs(OUTPUT_DIR, exist_ok=True)
         
-        # Define single output file
-        output_file = os.path.join(OUTPUT_DIR, 'validators.json')
-        
-        write_json_atomic(output_file, output_data)
+        feed.write(output_file, output_data)
             
         logger.info(f"Successfully saved validator data to {output_file}")
         logger.info(f"Total validators: {len(validators)}")

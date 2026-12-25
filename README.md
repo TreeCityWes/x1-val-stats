@@ -10,8 +10,7 @@ https://raw.githubusercontent.com/TreeCityWes/x1-val-stats/refs/heads/main/publi
 
 - The schedule asks for a run every 5 minutes, but GitHub delays and skips scheduled runs. In December 2026 it ran about 4 times a day. Check `metadata.lastUpdated` for the age of the data.
 - Merging a change to `fetch_validators.py` or that workflow starts a run straight away.
-- If the validator data can't be fetched, the last good file stays published. The run still shows as green, because the workflow ignores the script's exit code, so check `metadata.lastUpdated`.
-- If self-stake can't be fetched, the run shows a warning and publishes without the `selfStake` fields.
+- If a source fails or sends too little, its good values stay published. See [When a source fails](#when-a-source-fails).
 
 ## Output
 
@@ -19,10 +18,24 @@ https://raw.githubusercontent.com/TreeCityWes/x1-val-stats/refs/heads/main/publi
 
 **These fields aren't collected yet and are always 0 or blank:** `skipRate`, `stakePercent`, `leaderSlots`, `blocksProduced`, `skippedSlots`, `totalSlots`, `blockProductionRate`, `upcomingLeaderSlots`, `ipAddress`, `ipAddressCensored`, `gossipPort`, `tpuPort`, `rpcPort` and `shredVersion`. Don't read them as real zeros.
 
-Two more to read with care:
+More to read with care:
 
+- `selfStake` is missing for validators x1.ninja has no value for, and `infoAddress` for those that haven't published their details. `metadata.selfStake` is missing if self-stake has never been fetched, and can contain nulls.
 - `uptimePercent` is 100 for a validator that is voting and 0 for one that isn't. It isn't measured uptime.
 - `credits` is 0 for a validator that hasn't earned credits in the current epoch.
+
+## When a source fails
+
+A reply is only used if it covers at least 80% of the validators that the published file already covers. The largest real drop between two runs was 7%, across 200 published files from October to December 2026. Every accepted reply becomes the next baseline, so a gradual decline still gets published.
+
+| Source | If its reply is missing or too short |
+|---|---|
+| Validator list | Nothing is published and the script exits with an error. This also happens if no validator is voting. |
+| `validatorInfo` (names, websites, icons), `nodes` (version, `featureSet`), `slot` (`currentSlot`, `slotsBehind`, `timeBehindSeconds`), `selfStake` | The previous values are kept, and everything else is updated. |
+
+`metadata.sources` has an entry for each source in the second row. `stale` is `true` when the previous values were kept, and `lastUpdated` says how old they are. The run itself still shows as green even when nothing is published, because the workflow ignores the script's exit code, so check `metadata.lastUpdated` too.
+
+**After a real drop of more than 20%,** those values stay frozen until someone accepts it. Check that the drop is real, then run both scripts once with `ACCEPT_DROP=1` and commit the result. An empty reply is never accepted.
 
 ## Run it yourself
 
@@ -38,6 +51,7 @@ It only reads from the network, and needs no wallet.
 |---|---|---|
 | `--rpc-url` | `RPC_URL` | `https://rpc.mainnet.x1.xyz` |
 | `--output-dir` | `OUTPUT_DIR` | `public/data` |
+| | `ACCEPT_DROP` | Off. Set to `1` to publish a drop of more than 20%. |
 | `--fast` | | Off. Skips `slotsBehind` and `timeBehindSeconds`, leaving them 0. |
 
 ## Tests
