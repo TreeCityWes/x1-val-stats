@@ -1,5 +1,6 @@
 """What must hold before validators.json is replaced. No network needed; all data is made up."""
 
+import http.client
 import io
 import json
 import os
@@ -13,17 +14,38 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+import feed
 import fetch_validators
 import merge_selfstake
 
-EPOCH, SLOT, SLOTS_IN_EPOCH = 7, 5000, 1000
+COUNT = 10
+SLOT = 1000
 
 
-def vote(number, stake, last_vote, epoch_credits):
+def rpc_answers(count=COUNT, infos=COUNT, nodes=COUNT, slot=SLOT):
+    """A small network. The last validator isn't voting, and the one before it
+    had no leader slots. The rest share the window equally."""
+    leaders = COUNT - 2
     return {
-        "nodePubkey": f"Identity{number}", "votePubkey": f"Vote{number}",
-        "activatedStake": stake, "commission": 10, "lastVote": last_vote,
-        "rootSlot": last_vote - 31, "epochCredits": epoch_credits,
+        "getEpochInfo": {"epoch": 7, "absoluteSlot": SLOT, "slotsInEpoch": 800},
+        "getVoteAccounts": {
+            "current": [vote(i, count - i) for i in range(count - 1)],
+            "delinquent": [vote(count - 1, 1)],
+        },
+        "getSlot": slot,
+        "getProgramAccounts": [info_account(f"Info{i}", f"Identity{i}", name=f"Name {i}") for i in range(infos)],
+        "getClusterNodes": [node(i, f"192.0.2.{i}:8001") for i in range(nodes)],
+        "getBlockProduction": {"value": {
+            "byIdentity": {f"Identity{i}": [800 // leaders, 800 // leaders - 5] for i in range(leaders)},
+            "range": {"firstSlot": SLOT - 799, "lastSlot": SLOT},
+        }},
+    }
+
+
+def vote(number, stake, **extra):
+    return {
+        "nodePubkey": f"Identity{number}", "votePubkey": f"Vote{number}", "activatedStake": stake, "commission": 10,
+        "lastVote": SLOT - 10, "rootSlot": SLOT - 41, "epochCredits": [[6, 400, 100], [7, 500, 400]], **extra,
     }
 
 
@@ -39,47 +61,23 @@ def node(number, gossip, **extra):
             "rpc": None, "version": "4.1.3", "featureSet": 11, "shredVersion": 22, **extra}
 
 
-def rpc_answers():
-    """1: voting, skips blocks. 2: voting, had no leader slots. 3: not voting, not in gossip."""
-    return {
-        "getEpochInfo": {"epoch": EPOCH, "absoluteSlot": SLOT, "slotsInEpoch": SLOTS_IN_EPOCH},
-        "getVoteAccounts": {
-            "current": [
-                vote(2, 1_000, SLOT - 5, [[EPOCH, 90, 40]]),
-                vote(1, 6_000, SLOT, [[EPOCH - 1, 400, 100], [EPOCH, 500, 400]]),
-            ],
-            "delinquent": [vote(3, 1_000, 100, [[EPOCH - 1, 300, 200]])],
-        },
-        "getSlot": SLOT + 2,
-        "getProgramAccounts": [
-            info_account("Info1", "Identity1", name=" Example One ", website="https://example.com"),
-            info_account("Info2", "Identity2", name=""),
-            info_account("Forged", "Identity1", signer=False, name="Impostor"),
-            {"pubkey": "Other", "account": {"data": ["AAAA", "base64"]}},
-        ],
-        "getClusterNodes": [
-            node(1, "192.0.2.44:8001", tpuQuic="192.0.2.44:8009", rpc="192.0.2.44:8899"),
-            node(2, "[2001:db8:aa:bb::1]:8001"),
-        ],
-        "getBlockProduction": {"value": {
-            "byIdentity": {"Identity1": [200, 190]},
-            "range": {"firstSlot": SLOT - SLOTS_IN_EPOCH + 1, "lastSlot": SLOT},
-        }},
-    }
+class PublishTest(unittest.TestCase):
+    """Runs both scripts the way the workflow does, one update after another."""
 
-
-class FetchTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.output = Path(tmp.name) / "out" / "validators.json"
-        self.answers = rpc_answers()
         self.calls = {}
-        patcher = mock.patch.object(fetch_validators, "rpc_call", self.answer)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        fetch_validators.logger.disabled = True
-        self.addCleanup(setattr, fetch_validators.logger, "disabled", False)
+        for target, name, value in [
+            (fetch_validators, "rpc_call", self.answer),
+            (fetch_validators.logger, "disabled", True),
+            (feed.logger, "disabled", True),
+            (merge_selfstake, "VALIDATORS_PATH", self.output),
+        ]:
+            patcher = mock.patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def answer(self, method, params=None):
         self.calls[method] = params
@@ -88,61 +86,272 @@ class FetchTest(unittest.TestCase):
             raise answer
         return answer
 
-    def run_main(self):
+    def fetch(self, **answers):
+        self.answers = {**rpc_answers(), **answers}
         # The same arguments as the workflow, plus a place to write.
         return fetch_validators.main(["--fast", "--output-dir", str(self.output.parent)])
 
-    def fetch(self):
-        self.assertEqual(self.run_main(), 0)
+    def fetch_vote(self, **changes):
+        """Publish with changes to validator 0's vote account, and return its record."""
+        votes = rpc_answers()["getVoteAccounts"]
+        votes["current"][0].update(changes)
+        self.assertEqual(self.fetch(getVoteAccounts=votes), 0)
+        return self.read()[1]["Vote0"]
+
+    def merge(self, reply):
+        out = io.StringIO()
+        with mock.patch.object(merge_selfstake, "fetch_selfstake", side_effect=[reply]), \
+                mock.patch.dict(os.environ, GITHUB_ACTIONS="true"), \
+                redirect_stdout(out), redirect_stderr(io.StringIO()):
+            self.assertEqual(merge_selfstake.merge(), 0)
+        return out.getvalue()
+
+    def self_stake(self, count=COUNT, amount=7):
+        return {"selfStake": {f"Vote{i}": str(amount) for i in range(count)}, "source": "example"}
+
+    def read(self):
         data = json.loads(self.output.read_text())
-        return data, {v["identityPubkey"]: v for v in data["validators"]}
+        return data, {v["votePubkey"]: v for v in data["validators"]}
+
+    def publish_good(self):
+        self.assertEqual(self.fetch(), 0)
+        self.merge(self.self_stake())
+        return self.read()
+
+    def assert_kept(self, before, after, fields):
+        for vote, validator in after.items():
+            self.assertEqual({f: validator.get(f) for f in fields}, {f: before[vote].get(f) for f in fields})
+
+    def test_good_run(self):
+        data, by_vote = self.publish_good()
+        self.assertEqual(len(by_vote), COUNT)
+        first = by_vote["Vote0"]
+        self.assertEqual((first["name"], first["featureSet"], first["slotsBehind"], first["selfStake"]),
+                         ("Name 0", 11, 10, 7))
+        self.assertEqual(data["metadata"]["delinquentValidators"], 1)
+        self.assertEqual(data["performance"]["clusterStats"], {})
+        self.assertEqual({k: v["stale"] for k, v in data["metadata"]["sources"].items()},
+                         {"validatorInfo": False, "nodes": False, "slot": False, "selfStake": False,
+                          "blockProduction": False})
+
+    def test_suspect_validator_list_publishes_nothing(self):
+        self.publish_good()
+        published = self.output.read_text()
+        good = rpc_answers()["getVoteAccounts"]
+        for name, reply in {
+            "failed": RuntimeError("rpc down"),
+            "empty": {"current": [], "delinquent": []},
+            "short": rpc_answers(count=7)["getVoteAccounts"],
+            "none voting": {"current": [], "delinquent": good["current"] + good["delinquent"]},
+            "odd layout": {},
+        }.items():
+            with self.subTest(name):
+                self.assertEqual(self.fetch(getVoteAccounts=reply), 1)
+                self.assertEqual(self.output.read_text(), published)
+
+    def test_gradual_drop_is_published(self):
+        self.publish_good()
+        for count in (8, 7, 6, 5, 4):  # Never less than 80% of the one before
+            self.assertEqual(self.fetch(getVoteAccounts=rpc_answers(count=count)["getVoteAccounts"]), 0)
+            self.assertEqual(len(self.read()[1]), count)
+
+    def test_large_drop_needs_accepting(self):
+        self.publish_good()
+        with mock.patch.dict(os.environ, {feed.ACCEPT_DROP_ENV: "1"}):
+            self.assertEqual(self.fetch(getVoteAccounts=rpc_answers(count=3)["getVoteAccounts"]), 0)
+            self.assertEqual(self.fetch(getVoteAccounts={"current": [], "delinquent": []}), 1)
+        self.assertEqual(len(self.read()[1]), 3)
+
+    def assert_source_kept(self, source, command, replies, fields):
+        before_data, before = self.publish_good()
+        updated = before_data["metadata"]["sources"][source]["lastUpdated"]
+        for reply in replies:
+            with self.subTest(reply=reply):
+                self.assertEqual(self.fetch(**{command: reply}), 0)
+                data, after = self.read()
+                self.assert_kept(before, after, fields)
+                self.assertEqual(data["metadata"]["sources"][source], {"stale": True, "lastUpdated": updated})
+                self.assertGreater(data["metadata"]["lastUpdated"], updated)
+        return before_data, data
+
+    def test_bad_node_list_keeps_previous_details(self):
+        self.assert_source_kept("nodes", "getClusterNodes", [RuntimeError("down"), [], [{}], rpc_answers(nodes=7)["getClusterNodes"]],
+                                fetch_validators.NODE_FIELDS)
+
+    def test_bad_validator_info_keeps_previous_names(self):
+        self.assert_source_kept("validatorInfo", "getProgramAccounts",
+                                [RuntimeError("down"), [], [{}], rpc_answers(infos=7)["getProgramAccounts"]],
+                                fetch_validators.INFO_FIELDS)
+
+    def test_bad_slot_keeps_previous_slots(self):
+        before, after = self.assert_source_kept("slot", "getSlot", [RuntimeError("down"), 0, 500],
+                                                ["slotsBehind", "timeBehindSeconds"])
+        self.assertEqual(after["metadata"]["currentSlot"], before["metadata"]["currentSlot"])
+
+    def test_bad_self_stake_keeps_previous_amounts(self):
+        before_data, before = self.publish_good()
+        for reply in (TimeoutError("slow"), http.client.IncompleteRead(b""), ValueError("not JSON"), [],
+                      {"selfStake": {}}, self.self_stake(count=7, amount=8), {"selfStake": {"Vote0": None}}):
+            with self.subTest(reply=reply):
+                self.assertEqual(self.fetch(), 0)
+                self.assertIn("::warning", self.merge(reply))
+                data, after = self.read()
+                self.assert_kept(before, after, ["selfStake"])
+                self.assertEqual(data["metadata"]["selfStake"], before_data["metadata"]["selfStake"])
+                self.assertEqual(data["metadata"]["sources"]["selfStake"], {
+                    "stale": True, "lastUpdated": before_data["metadata"]["sources"]["selfStake"]["lastUpdated"]})
+
+    def test_good_self_stake_replaces_previous_amounts(self):
+        self.publish_good()
+        self.assertEqual(self.fetch(), 0)
+        self.merge(self.self_stake(count=9, amount=8))
+        data, by_vote = self.read()
+        self.assertEqual(by_vote["Vote0"]["selfStake"], 8)
+        self.assertNotIn("selfStake", by_vote["Vote9"])
+        self.assertFalse(data["metadata"]["sources"]["selfStake"]["stale"])
+
+    def test_previous_file_from_before_sources_existed(self):
+        data, _ = self.publish_good()
+        del data["metadata"]["sources"]
+        data["metadata"]["lastUpdated"] = "2026-01-01"
+        self.output.write_text(json.dumps(data))
+        self.assertEqual(self.fetch(getClusterNodes=[]), 0)
+        self.assertEqual(self.read()[0]["metadata"]["sources"]["nodes"], {"stale": True, "lastUpdated": "2026-01-01"})
+
+    def test_interrupted_write_keeps_the_last_good_file(self):
+        self.publish_good()
+        published = self.output.read_text()
+        with mock.patch.object(feed.json, "dump", side_effect=OSError("disk full")):
+            self.assertEqual(self.fetch(), 1)
+        self.assertEqual(self.output.read_text(), published)
+        self.assertEqual(os.listdir(self.output.parent), ["validators.json"])
+
+    def test_only_calls_read_methods(self):
+        self.publish_good()
+        self.assertTrue(all(method.startswith("get") for method in self.calls))
+
+    # Block production
+
+    def bad_block_production(self):
+        """Replies that failed, are empty, or leave slots or validators out."""
+        good = rpc_answers()["getBlockProduction"]["value"]
+        missing_one = {k: v for k, v in good["byIdentity"].items() if k != "Identity0"}
+        return [
+            RuntimeError("down"),
+            {},
+            {"value": None},
+            {"value": {**good, "byIdentity": None}},
+            {"value": {**good, "byIdentity": {}}},
+            {"value": {**good, "byIdentity": missing_one}},
+            {"value": {"byIdentity": {"Identity0": [10, 10]}, "range": {"firstSlot": SLOT - 9, "lastSlot": SLOT}}},
+            {"value": {"byIdentity": {"Identity0": [10, 10]}, "range": {"firstSlot": SLOT - 799, "lastSlot": SLOT - 790}}},
+        ]
+
+    def test_bad_block_production_keeps_previous_values(self):
+        before_data, before = self.publish_good()
+        self.assertGreater(before["Vote0"]["skipRate"], 0)
+        for reply in self.bad_block_production():
+            with self.subTest(reply=reply):
+                self.assertEqual(self.fetch(getBlockProduction=reply), 0)
+                data, after = self.read()
+                self.assert_kept(before, after, [*fetch_validators.BLOCK_FIELDS, "performanceScore"])
+                self.assertEqual(data["metadata"]["sources"]["blockProduction"],
+                                 {**before_data["metadata"]["sources"]["blockProduction"], "stale": True})
+
+    def test_bad_block_production_is_unknown_without_real_previous_values(self):
+        for name in ("no file", "file with placeholder zeros"):
+            with self.subTest(name):
+                if name != "no file":
+                    data, by_vote = self.publish_good()
+                    del data["metadata"]["sources"]["blockProduction"]
+                    for validator in data["validators"]:
+                        validator.update(dict.fromkeys(fetch_validators.BLOCK_FIELDS, 0))
+                    self.output.write_text(json.dumps(data))
+                self.assertEqual(self.fetch(getBlockProduction={"value": None}), 0)
+                data, by_vote = self.read()
+                for vote_account, score in (("Vote0", 100), ("Vote9", 80)):
+                    validator = by_vote[vote_account]
+                    self.assertEqual({validator[f] for f in fetch_validators.BLOCK_FIELDS}, {-1})
+                    self.assertLessEqual(set(fetch_validators.BLOCK_FIELDS), set(validator["unknownFields"]))
+                    self.assertEqual(validator["performanceScore"], score)
+                self.assertEqual(data["performance"]["averageSkipRate"], -1)
+                self.assertEqual(data["performance"]["averageBlockProductionRate"], -1)
+                self.assertEqual(data["metadata"]["sources"]["blockProduction"], {"stale": True, "lastUpdated": ""})
+
+    def test_rates_are_percentages_and_unknown_without_leader_slots(self):
+        data, by_vote = self.publish_good()
+        self.assert_values(by_vote["Vote0"], totalSlots=800, leaderSlots=100, blocksProduced=95, skippedSlots=5,
+                           skipRate=5, blockProductionRate=95, performanceScore=96)
+        self.assert_values(by_vote["Vote8"], leaderSlots=0, blocksProduced=0, skipRate=-1, blockProductionRate=-1,
+                           performanceScore=100)
+        self.assertIn("skipRate", by_vote["Vote8"]["unknownFields"])
+        self.assertNotIn("leaderSlots", by_vote["Vote8"]["unknownFields"])
+        # Two validators have no rate. Counting their -1 would pull these down.
+        self.assertEqual(data["performance"]["averageSkipRate"], 5)
+        self.assertEqual(data["performance"]["averageBlockProductionRate"], 95)
+
+    # Single fields
 
     def assert_values(self, validator, **expected):
         self.assertEqual({key: validator[key] for key in expected}, expected)
 
-    def test_identity_stake_and_credits(self):
-        data, by_id = self.fetch()
-        self.assertEqual([v["activatedStake"] for v in data["validators"]], [6_000, 1_000, 1_000])
-        self.assert_values(by_id["Identity1"], votePubkey="Vote1", stakePercent=75, commission=10,
-                           credits=500, epochCredits=100, delinquent=False, slotsBehind=2, version="4.1.3")
+    def test_stake_and_credits(self):
+        data, by_vote = self.publish_good()
+        stakes = [v["activatedStake"] for v in data["validators"]]
+        self.assertEqual(stakes, sorted(stakes, reverse=True))
+        self.assertAlmostEqual(sum(v["stakePercent"] for v in by_vote.values()), 100)
+        self.assert_values(by_vote["Vote0"], stakePercent=10 / 55 * 100, credits=500, epochCredits=100, commission=10)
         # No credits this epoch counts as 0, as it did with the Solana CLI.
-        self.assert_values(by_id["Identity3"], credits=0, epochCredits=0, delinquent=True, version="unknown")
-        self.assertEqual(data["metadata"]["delinquentValidators"], 1)
-        self.assertEqual(data["performance"]["clusterStats"], {})
+        self.assert_values(self.fetch_vote(epochCredits=[[6, 400, 100]]), credits=0, epochCredits=0)
 
-    def test_names_must_be_signed_by_the_validator(self):
-        _, by_id = self.fetch()
-        self.assert_values(by_id["Identity1"], name="Example One", website="https://example.com", infoAddress="Info1")
-        self.assert_values(by_id["Identity2"], name="(not set)")
-        self.assert_values(by_id["Identity3"], name="Validator Identity")
+    def test_out_of_date_epoch_publishes_nothing(self):
+        self.publish_good()
+        published = self.output.read_text()
+        for reply in (RuntimeError("down"), {"epoch": 6, "absoluteSlot": 0, "slotsInEpoch": 800}):
+            with self.subTest(reply=reply):
+                self.assertEqual(self.fetch(getEpochInfo=reply), 1)
+                self.assertEqual(self.output.read_text(), published)
 
-    def test_rates_are_percentages(self):
-        data, by_id = self.fetch()
-        self.assert_values(by_id["Identity1"], totalSlots=1000, leaderSlots=200, blocksProduced=190,
-                           skippedSlots=10, skipRate=5, blockProductionRate=95, performanceScore=96)
-        self.assertEqual(data["performance"]["averageSkipRate"], 5)
-        self.assertEqual(self.calls["getBlockProduction"][0]["range"], {"firstSlot": 4001})
+    def test_slot_a_moment_behind_is_corrected(self):
+        self.assertEqual(self.fetch(getSlot=SLOT - 12), 0)
+        data, by_vote = self.read()
+        self.assertEqual(data["metadata"]["currentSlot"], SLOT - 10)  # The highest vote
+        self.assertEqual(by_vote["Vote0"]["slotsBehind"], 0)
 
-    def test_no_leader_slots_is_an_unknown_rate(self):
-        _, by_id = self.fetch()
-        self.assert_values(by_id["Identity2"], leaderSlots=0, blocksProduced=0, skipRate=-1,
-                           blockProductionRate=-1, performanceScore=100)
-        self.assertIn("skipRate", by_id["Identity2"]["unknownFields"])
-        self.assertNotIn("leaderSlots", by_id["Identity2"]["unknownFields"])
+    def test_no_slot_and_no_previous_file_is_unknown(self):
+        self.assertEqual(self.fetch(getSlot=0), 0)
+        data, by_vote = self.read()
+        self.assertEqual(data["metadata"]["currentSlot"], -1)
+        self.assert_values(by_vote["Vote0"], slotsBehind=-1, timeBehindSeconds=-1)
 
-    def test_failed_block_production_publishes_unknowns(self):
-        self.answers["getBlockProduction"] = RuntimeError("rpc down")
-        data, by_id = self.fetch()
-        self.assert_values(by_id["Identity1"], leaderSlots=-1, blocksProduced=-1, skipRate=-1, performanceScore=100)
-        self.assert_values(by_id["Identity3"], performanceScore=80)
-        self.assertEqual(data["performance"]["averageSkipRate"], -1)
-        self.assertEqual(data["metadata"]["sources"]["blockProduction"], {"ok": False})
+    def test_missing_root_slot_and_no_votes_are_unknown(self):
+        validator = self.fetch_vote(rootSlot=None, lastVote=0)
+        self.assert_values(validator, rootSlot=-1, slotsBehind=-1, timeBehindSeconds=-1)
+        self.assertLessEqual({"rootSlot", "slotsBehind", "timeBehindSeconds"}, set(validator["unknownFields"]))
+
+    def test_validator_info_text(self):
+        accounts = [
+            info_account("Info0", "Identity0", name=" Example ", website="https://example.com"),
+            info_account("Info1", "Identity1", name=""),
+            info_account("Unsigned", "Identity0", signer=False, name="Other"),
+            {"pubkey": "Raw", "account": {"data": ["AAAA", "base64"]}},
+        ]
+        self.assertEqual(self.fetch(getProgramAccounts=accounts), 0)
+        _, by_vote = self.read()
+        self.assert_values(by_vote["Vote0"], name="Example", website="https://example.com", infoAddress="Info0")
+        self.assert_values(by_vote["Vote1"], name="(not set)")
+        self.assert_values(by_vote["Vote2"], name="Validator Identity")
 
     def test_only_censored_ips_are_published(self):
-        data, by_id = self.fetch()
-        self.assert_values(by_id["Identity1"], ipAddressCensored="192.0.2.XXX", gossipPort=8001, tpuPort=8009, rpcPort=8899)
-        self.assert_values(by_id["Identity2"], ipAddressCensored="2001:db8:XXX", gossipPort=8001, rpcPort=0)
-        self.assert_values(by_id["Identity3"], ipAddressCensored="", gossipPort=0)
+        nodes = [
+            node(0, "192.0.2.44:8001", tpuQuic="192.0.2.44:8009", rpc="192.0.2.44:8899"),
+            node(1, "[2001:db8:aa:bb::1]:8001"),
+        ]
+        self.assertEqual(self.fetch(getClusterNodes=nodes), 0)
+        data, by_vote = self.read()
+        self.assert_values(by_vote["Vote0"], ipAddressCensored="192.0.2.XXX", gossipPort=8001, tpuPort=8009, rpcPort=8899)
+        self.assert_values(by_vote["Vote1"], ipAddressCensored="2001:db8:XXX", gossipPort=8001, rpcPort=0)
+        self.assert_values(by_vote["Vote2"], ipAddressCensored="", gossipPort=0, version="unknown")
         self.assertEqual({v["ipAddress"] for v in data["validators"]}, {""})
         for address in ("192.0.2.44", "2001:db8:aa"):
             self.assertNotIn(address, self.output.read_text())
@@ -157,40 +366,16 @@ class FetchTest(unittest.TestCase):
         }
         text = {"identityPubkey", "votePubkey", "name", "website", "details", "iconUrl", "keybaseUsername",
                 "version", "ipAddress", "ipAddressCensored"}
-        for block_production in (self.answers["getBlockProduction"], RuntimeError("rpc down")):
-            self.answers["getBlockProduction"] = block_production
-            for validator in self.fetch()[1].values():
+        bad = {"getSlot": 0, "getProgramAccounts": [], "getClusterNodes": [], "getBlockProduction": {"value": None}}
+        for answers in ({}, bad):
+            self.output.unlink(missing_ok=True)
+            self.assertEqual(self.fetch(**answers), 0)
+            for validator in self.read()[1].values():
                 for name in numbers:
                     self.assertIn(type(validator[name]), (int, float), name)
                 for name in text:
                     self.assertIsInstance(validator[name], str, name)
                 self.assertIsInstance(validator["delinquent"], bool)
-
-    def test_failed_or_empty_calls_keep_the_last_good_file(self):
-        self.output.parent.mkdir(parents=True)
-        for method, answer in [
-            ("getVoteAccounts", RuntimeError("rpc down")),
-            ("getVoteAccounts", {"current": [], "delinquent": []}),
-            ("getProgramAccounts", RuntimeError("rpc down")),
-            ("getClusterNodes", RuntimeError("rpc down")),
-        ]:
-            with self.subTest(method=method, answer=answer):
-                self.output.write_text("last good")
-                self.answers = {**rpc_answers(), method: answer}
-                self.assertEqual(self.run_main(), 1)
-                self.assertEqual(self.output.read_text(), "last good")
-
-    def test_interrupted_write_keeps_the_last_good_file(self):
-        self.output.parent.mkdir(parents=True)
-        self.output.write_text("last good")
-        with mock.patch.object(fetch_validators.json, "dump", side_effect=OSError("disk full")):
-            self.assertEqual(self.run_main(), 1)
-        self.assertEqual(self.output.read_text(), "last good")
-        self.assertEqual(os.listdir(self.output.parent), ["validators.json"])
-
-    def test_only_calls_read_methods(self):
-        self.fetch()
-        self.assertTrue(all(method.startswith("get") for method in self.calls))
 
 
 class RpcCallTest(unittest.TestCase):
@@ -209,44 +394,15 @@ class RpcCallTest(unittest.TestCase):
                 return str(e), urlopen.call_count
 
     def test_retries_then_succeeds(self):
-        self.assertEqual(self.call(TimeoutError("slow"), {"error": {"message": "busy"}}, {"result": 5}), (5, 3))
+        for failure in (TimeoutError("slow"), ConnectionResetError(), http.client.RemoteDisconnected(),
+                        http.client.IncompleteRead(b"{"), {"error": {"message": "busy"}}, {"result": None}, []):
+            with self.subTest(failure=failure):
+                self.assertEqual(self.call(failure, failure, {"result": 5}), (5, 3))
 
     def test_gives_up_with_the_reason(self):
         message, attempts = self.call(*[TimeoutError("slow")] * 3)
         self.assertEqual(attempts, 3)
         self.assertIn("getSlot failed after 3 attempts: slow", message)
-
-
-class MergeSelfStakeTest(unittest.TestCase):
-    def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.path = Path(tmp.name) / "validators.json"
-        self.path.write_text(json.dumps({"validators": [{"votePubkey": "Vote1"}, {"votePubkey": "Vote2"}]}))
-        patcher = mock.patch.object(merge_selfstake, "VALIDATORS_PATH", self.path)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-
-    def merge(self, **fetch):
-        out = io.StringIO()
-        with mock.patch.object(merge_selfstake, "fetch_selfstake", **fetch), \
-                mock.patch.dict(os.environ, GITHUB_ACTIONS="true"), \
-                redirect_stdout(out), redirect_stderr(io.StringIO()):
-            self.assertEqual(merge_selfstake.merge(), 0)
-        return out.getvalue()
-
-    def test_adds_self_stake_where_known(self):
-        self.merge(return_value={"selfStake": {"Vote1": "123"}})
-        first, second = json.loads(self.path.read_text())["validators"]
-        self.assertEqual(first["selfStake"], 123)
-        self.assertNotIn("selfStake", second)
-
-    def test_outage_warns_and_leaves_the_file_alone(self):
-        before = self.path.read_text()
-        for error in (TimeoutError("timed out"), ValueError("not JSON"), RuntimeError("HTTP 503")):
-            with self.subTest(error=error):
-                self.assertIn("::warning", self.merge(side_effect=error))
-                self.assertEqual(self.path.read_text(), before)
 
 
 if __name__ == "__main__":

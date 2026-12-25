@@ -6,9 +6,12 @@ publish null or leave a field out: known consumers do arithmetic on these
 fields and break. A number that can't be known is UNKNOWN (-1), or 0 for ports
 and IDs that are never 0; text is blank. Each validator's `unknownFields` lists
 which ones that applies to.
+
+A bad reply from one source must not replace good published values: see feed.py.
 """
 
 import argparse
+import http.client
 import ipaddress
 import json
 import logging
@@ -17,7 +20,9 @@ import sys
 import time
 import urllib.request
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+import feed
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
@@ -31,7 +36,15 @@ TIMEOUT_SEC = 60
 CONFIG_PROGRAM = "Config1111111111111111111111111111111111111"
 CONFIRMED = {"commitment": "confirmed"}
 SECONDS_PER_SLOT = 0.4
+MAX_SLOT_LAG = 150  # About a minute
 UNKNOWN = -1
+
+# What each source fills in, and so what is kept when it fails.
+INFO_FIELDS = ["name", "website", "details", "iconUrl", "keybaseUsername", "infoAddress"]
+NODE_FIELDS = ["version", "ipAddressCensored", "gossipPort", "tpuPort", "rpcPort", "featureSet", "shredVersion"]
+SLOT_FIELDS = ["slotsBehind", "timeBehindSeconds"]
+BLOCK_FIELDS = ["totalSlots", "leaderSlots", "blocksProduced", "skippedSlots", "skipRate", "blockProductionRate"]
+SELF_STAKE_FIELDS = ["selfStake", "selfStakeStrict"]
 
 
 def rpc_call(method: str, params: Optional[list] = None) -> Any:
@@ -45,15 +58,26 @@ def rpc_call(method: str, params: Optional[list] = None) -> Any:
             )
             with urllib.request.urlopen(request, timeout=TIMEOUT_SEC) as response:
                 answer = json.loads(response.read().decode("utf-8"))
-            if "result" not in answer:
-                raise RuntimeError(f"RPC error: {answer.get('error')}")
+            if not isinstance(answer, dict) or answer.get("result") is None:
+                raise RuntimeError(f"no result in the reply: {str(answer)[:200]}")
             return answer["result"]
-        except (OSError, ValueError, RuntimeError) as e:  # URLError is an OSError
+        # URLError and most dropped connections are OSErrors. A connection
+        # dropped part-way through a reply is an HTTPException.
+        except (OSError, http.client.HTTPException, ValueError, RuntimeError) as e:
             if attempt == MAX_RETRIES:
                 raise RuntimeError(f"{method} failed after {attempt} attempts: {e}") from e
             delay = RETRY_DELAY * 2 ** (attempt - 1)
             logger.warning(f"{method} attempt {attempt}/{MAX_RETRIES} failed: {e}. Retrying in {delay}s")
             time.sleep(delay)
+
+
+def try_source(source: str, fetch: Callable[[], Any], fallback: Any) -> Any:
+    """Fetch one source, or return the fallback so the others still update."""
+    try:
+        return fetch()
+    except Exception as e:  # The call failed, or the reply had an odd layout
+        logger.warning(f"{source} is unavailable: {e!r}")
+        return fallback
 
 
 def split_address(address: Optional[str]) -> Tuple[str, int]:
@@ -85,8 +109,7 @@ def get_validator_info() -> Dict[str, Dict]:
         if parsed.get("type") != "validatorInfo":
             continue
         keys = parsed["info"]["keys"]
-        # The second key is the validator, and must have signed. Without this
-        # check anyone could publish a name for someone else's validator.
+        # The second key identifies the validator, and has to be a signer.
         if len(keys) < 2 or not keys[1].get("signer"):
             continue
         published = parsed["info"].get("configData") or {}
@@ -102,29 +125,48 @@ def get_validator_info() -> Dict[str, Dict]:
     return info
 
 
-def get_block_production(epoch_info: Dict) -> Optional[Dict]:
+def get_nodes() -> Dict[str, Dict]:
+    """Software and addresses of the nodes on the network, by identity."""
+    return {node["pubkey"]: node for node in rpc_call("getClusterNodes")}
+
+
+def is_recent(slot: int, highest_vote: int) -> bool:
+    """Whether a slot can be current. Validators have already voted on
+    `highest_vote`, so the chain is at least that far along."""
+    return slot >= highest_vote - MAX_SLOT_LAG
+
+
+def get_current_slot(highest_vote: int) -> int:
+    slot = rpc_call("getSlot", [CONFIRMED])
+    if not is_recent(slot, highest_vote):
+        raise RuntimeError(f"slot {slot} is out of date: validators have already voted on {highest_vote}")
+    return max(slot, highest_vote)  # The node may be a moment behind
+
+
+def get_block_production(epoch_info: Dict) -> Dict:
     """Leader slots and blocks over the last epoch's worth of slots.
 
     A rolling window, because an epoch lasts about a day: early in one, a single
-    missed turn would look like a very high skip rate. Returns None if the call
-    fails, so the rest of the feed can still be published.
+    missed turn would look like a very high skip rate.
     """
-    first_slot = max(0, epoch_info["absoluteSlot"] - epoch_info["slotsInEpoch"] + 1)
-    try:
-        value = rpc_call("getBlockProduction", [{"range": {"firstSlot": first_slot}, **CONFIRMED}])["value"]
-    except RuntimeError as e:
-        logger.warning(f"Publishing block production as unknown: {e}")
-        return None
-    return {**value["range"], "byIdentity": value["byIdentity"]}
+    latest_slot = epoch_info["absoluteSlot"]
+    wanted_first = max(0, latest_slot - epoch_info["slotsInEpoch"] + 1)
+    value = rpc_call("getBlockProduction", [{"range": {"firstSlot": wanted_first}, **CONFIRMED}])["value"]
+    by_identity, first_slot, last_slot = value["byIdentity"], value["range"]["firstSlot"], value["range"]["lastSlot"]
+    if first_slot != wanted_first or not is_recent(last_slot, latest_slot):
+        raise RuntimeError(f"asked for slots {wanted_first} to {latest_slot}, got {first_slot} to {last_slot}")
+    # Every slot has exactly one leader, so a complete reply adds up. Without
+    # this, a validator left out by mistake would look like it had none.
+    assigned = sum(leader_slots for leader_slots, _ in by_identity.values())
+    if assigned != last_slot - first_slot + 1:
+        raise RuntimeError(f"the reply accounts for {assigned} of {last_slot - first_slot + 1} slots")
+    return {"firstSlot": first_slot, "lastSlot": last_slot, "byIdentity": by_identity}
 
 
 def block_fields(identity: str, production: Optional[Dict]) -> Dict:
     """Block production fields. Rates are percentages from 0 to 100."""
     if production is None:
-        return dict.fromkeys(
-            ["totalSlots", "leaderSlots", "blocksProduced", "skippedSlots", "skipRate", "blockProductionRate"],
-            UNKNOWN,
-        )
+        return dict.fromkeys(BLOCK_FIELDS, UNKNOWN)
     # The RPC leaves out validators that had no leader slots: a real 0, but
     # with nothing to work out a rate from.
     leader_slots, blocks = production["byIdentity"].get(identity, (0, 0))
@@ -146,7 +188,7 @@ def performance_score(skip_rate: float, delinquent: bool) -> float:
     return max(0, score)
 
 
-def build_validator(vote: Dict, delinquent: bool, epoch: int, slot: int, total_stake: int,
+def build_validator(vote: Dict, delinquent: bool, epoch: int, slot: Optional[int], total_stake: int,
                     info: Optional[Dict], node: Optional[Dict], production: Optional[Dict]) -> Dict:
     """Combine everything known about one validator into its published record."""
     identity = vote["nodePubkey"]
@@ -156,10 +198,10 @@ def build_validator(vote: Dict, delinquent: bool, epoch: int, slot: int, total_s
     tpu_port = split_address(node.get("tpu") or node.get("tpuQuic"))[1]
     # [epoch, credits, credits before that epoch]. 0 if none this epoch.
     credits, previous_credits = next((c[1:] for c in vote["epochCredits"] if c[0] == epoch), (0, 0))
-    slots_behind = max(0, slot - vote["lastVote"])
-    blocks = block_fields(identity, production)
+    # A last vote of 0 means the validator has never voted.
+    slots_behind = max(0, slot - vote["lastVote"]) if slot and vote["lastVote"] else UNKNOWN
 
-    record = {
+    return {
         "identityPubkey": identity,
         "votePubkey": vote["votePubkey"],
         "name": f"Validator {identity[:8]}",
@@ -171,35 +213,37 @@ def build_validator(vote: Dict, delinquent: bool, epoch: int, slot: int, total_s
         "activatedStake": vote["activatedStake"],
         "stakePercent": vote["activatedStake"] / total_stake * 100 if total_stake else 0,
         "lastVote": vote["lastVote"],
-        "rootSlot": vote["rootSlot"],
+        "rootSlot": UNKNOWN if vote["rootSlot"] is None else vote["rootSlot"],
         "credits": credits,
         "epochCredits": credits - previous_credits,
         "version": node.get("version") or "unknown",
         "delinquent": delinquent,
-        "skipRate": blocks["skipRate"],
+        "skipRate": UNKNOWN,  # Set below; listed here to keep the field order.
         "ipAddress": "",  # Withheld on purpose: git history would keep it forever.
         "ipAddressCensored": censor_ip(ip),
         "gossipPort": gossip_port,
         "tpuPort": tpu_port,
         "rpcPort": split_address(node.get("rpc"))[1],
         "slotsBehind": slots_behind,
-        "timeBehindSeconds": slots_behind * SECONDS_PER_SLOT,
+        "timeBehindSeconds": slots_behind * SECONDS_PER_SLOT if slots_behind != UNKNOWN else UNKNOWN,
         "featureSet": node.get("featureSet") or 0,
         "shredVersion": node.get("shredVersion") or 0,
-        **blocks,
+        **block_fields(identity, production),
         "upcomingLeaderSlots": UNKNOWN,  # Not collected.
-        "performanceScore": performance_score(blocks["skipRate"], delinquent),
+        "performanceScore": UNKNOWN,  # Set once the skip rate is final.
         "uptimePercent": 0 if delinquent else 100,
         **(info or {}),
     }
-    record["unknownFields"] = [
-        name for name, value in record.items()
+
+
+def unknown_fields(validator: Dict) -> List[str]:
+    return [
+        name for name, value in validator.items()
         if value == UNKNOWN
         or (name == "version" and value == "unknown")
         or (name in ("ipAddressCensored", "gossipPort", "tpuPort", "rpcPort", "featureSet", "shredVersion")
             and not value)
     ]
-    return record
 
 
 def average_known(values: List[float]) -> float:
@@ -207,20 +251,27 @@ def average_known(values: List[float]) -> float:
     return sum(known) / len(known) if known else UNKNOWN
 
 
-def collect() -> Dict:
-    """Fetch everything and build the document. Raises if the validator list,
-    names or node details can't be fetched."""
+def collect(previous: Dict) -> Dict:
+    """Fetch everything and build the document, keeping the previous values of
+    any source that fails. Raises if the validator list can't be trusted."""
     # The epoch comes before the votes: if a new one starts in between, the old
     # epoch's credits are still in each vote account's history.
     epoch_info = rpc_call("getEpochInfo", [CONFIRMED])
     votes = rpc_call("getVoteAccounts", [CONFIRMED])
-    slot = rpc_call("getSlot", [CONFIRMED])
+    if not votes["current"]:
+        raise RuntimeError("getVoteAccounts returned no voting validators")
     accounts = [(vote, False) for vote in votes["current"]] + [(vote, True) for vote in votes["delinquent"]]
-    if not accounts:
-        raise RuntimeError("getVoteAccounts returned no validators")
-    info = get_validator_info()
-    nodes = {node["pubkey"]: node for node in rpc_call("getClusterNodes")}
-    production = get_block_production(epoch_info)
+    listed = {vote["votePubkey"] for vote, _ in accounts}
+    if not feed.is_plausible("Validator list", feed.covered(previous["validators"], "votePubkey"), listed):
+        raise RuntimeError("the validator list is suspect")
+    highest_vote = max(vote["lastVote"] for vote, _ in accounts)
+    if not is_recent(epoch_info["absoluteSlot"], highest_vote):
+        raise RuntimeError(f"the epoch reply is out of date: {epoch_info}")  # Credits depend on it
+
+    slot = try_source("Current slot", lambda: get_current_slot(highest_vote), None)
+    info = try_source("Validator info", get_validator_info, {})
+    nodes = try_source("Node list", get_nodes, {})
+    production = try_source("Block production", lambda: get_block_production(epoch_info), None)
 
     count = len(accounts)
     total_stake = sum(vote["activatedStake"] for vote, _ in accounts)
@@ -232,10 +283,31 @@ def collect() -> Dict:
     validators.sort(key=lambda v: v["activatedStake"], reverse=True)
 
     now = datetime.now(timezone.utc).isoformat()
-    block_source = {"ok": production is not None}
+    sources = {}
+
+    def settle(source: str, fresh: bool, fields: List[str]) -> None:
+        if not fresh:
+            feed.keep_previous(validators, previous, fields)
+        sources[source] = feed.source_status(previous, source, fresh, now)
+
+    for source, marker, fields in [("validatorInfo", "infoAddress", INFO_FIELDS), ("nodes", "featureSet", NODE_FIELDS)]:
+        before = feed.covered(previous["validators"], marker) & listed
+        settle(source, feed.is_plausible(source, before, feed.covered(validators, marker)), fields)
+    settle("slot", slot is not None, SLOT_FIELDS)
+    settle("selfStake", False, SELF_STAKE_FIELDS)  # merge_selfstake.py runs next and replaces these if it can.
     if production:
-        block_source.update(firstSlot=production["firstSlot"], lastSlot=production["lastSlot"])
-    return {
+        settle("blockProduction", True, BLOCK_FIELDS)
+        sources["blockProduction"].update(firstSlot=production["firstSlot"], lastSlot=production["lastSlot"])
+    elif "blockProduction" in previous["metadata"].get("sources", {}):
+        settle("blockProduction", False, BLOCK_FIELDS)
+    else:  # Older files have placeholder zeros here, which aren't worth keeping.
+        sources["blockProduction"] = {"stale": True, "lastUpdated": ""}
+
+    for validator in validators:
+        validator["performanceScore"] = performance_score(validator["skipRate"], validator["delinquent"])
+        validator["unknownFields"] = unknown_fields(validator)
+
+    data = {
         "validators": validators,
         "metadata": {
             "lastUpdated": now,
@@ -250,9 +322,9 @@ def collect() -> Dict:
             "averageStake": total_stake / count,
             "averageStakeSOL": total_stake / count / 1e9,
             "dataCollectionTime": now,
-            "currentSlot": slot,
+            "currentSlot": slot or previous["metadata"].get("currentSlot", UNKNOWN),
             "epoch": epoch_info["epoch"],
-            "sources": {"blockProduction": block_source},
+            "sources": sources,
             "withheldFields": ["ipAddress"],
         },
         "performance": {
@@ -264,19 +336,9 @@ def collect() -> Dict:
             "clusterStats": {},
         },
     }
-
-
-def write_json_atomic(path: str, data: Any) -> None:
-    """Write JSON beside the target, then swap it in, so a failure part-way
-    through never leaves a truncated file."""
-    tmp_path = f"{path}.tmp"
-    try:
-        with open(tmp_path, 'w') as f:
-            json.dump(data, f, indent=2)
-        os.replace(tmp_path, path)
-    finally:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
+    if "selfStake" in previous["metadata"]:
+        data["metadata"]["selfStake"] = previous["metadata"]["selfStake"]
+    return data
 
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
@@ -294,10 +356,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     RPC_URL = args.rpc_url
 
     try:
-        data = collect()
-        os.makedirs(args.output_dir, exist_ok=True)
         output_file = os.path.join(args.output_dir, 'validators.json')
-        write_json_atomic(output_file, data)
+        data = collect(feed.load(output_file))
+        os.makedirs(args.output_dir, exist_ok=True)
+        feed.write(output_file, data)
     except Exception as e:
         logger.error(f"Nothing published, the last good file is unchanged: {e!r}")
         return 1
