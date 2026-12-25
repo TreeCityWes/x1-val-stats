@@ -274,8 +274,12 @@ def get_validator_info() -> List[Dict]:
         logger.error(f"Failed to get validator info: {e}")
         return []
 
-def get_validators_extended() -> List[Dict]:
-    """Get extended validator information using 'solana validators' command."""
+def get_validators_extended() -> Dict[str, Dict]:
+    """Get extended validator information using 'solana validators' command.
+
+    Raises if the command fails or lists no validators: publishing an empty
+    list would wipe the feed, so the last good file has to stay in place.
+    """
     try:
         output = run_solana_command(["validators", "--output", "json"])
         data = json.loads(output)
@@ -303,10 +307,13 @@ def get_validators_extended() -> List[Dict]:
                 'stakePercent': (validator.get('activatedStake', 0) / average_stake * 100) if average_stake > 0 else 0
             }
         
-        return validators
     except Exception as e:
         logger.error(f"Error getting extended validator info: {e}")
-        return {}
+        raise
+
+    if not validators:
+        raise RuntimeError("the validator call returned no validators")
+    return validators
 
 def get_gossip_nodes() -> Dict[str, Dict]:
     """Get gossip node information including IP addresses."""
@@ -344,67 +351,6 @@ def get_gossip_nodes() -> Dict[str, Dict]:
         return node_info
     except Exception as e:
         logger.error(f"Error getting gossip nodes: {e}")
-        return {}
-
-def get_cluster_stats() -> Dict:
-    """Get overall cluster statistics using 'solana ping' command."""
-    try:
-        # Run ping command with 5 pings
-        output = run_solana_command(["ping", "-c", "5"], timeout=20)
-        
-        # Parse the output to extract stats
-        stats = {
-            'tps': 0,
-            'averageConfirmationTime': 0,
-            'maxConfirmationTime': 0,
-            'minConfirmationTime': 0,
-            'confirmationTimeStdDev': 0
-        }
-        
-        # Extract stats from output
-        for line in output.split('\n'):
-            line = line.strip()
-            
-            # Look for the TPS line
-            if 'TPS:' in line:
-                try:
-                    tps_part = line.split('TPS:')[1].strip().split()[0]
-                    stats['tps'] = float(tps_part)
-                except (IndexError, ValueError):
-                    pass
-            
-            # Look for confirmation time statistics
-            if 'Average confirmation time:' in line:
-                try:
-                    time_part = line.split(':')[1].strip().split()[0]
-                    stats['averageConfirmationTime'] = float(time_part)
-                except (IndexError, ValueError):
-                    pass
-            
-            if 'Minimum confirmation time:' in line:
-                try:
-                    time_part = line.split(':')[1].strip().split()[0]
-                    stats['minConfirmationTime'] = float(time_part)
-                except (IndexError, ValueError):
-                    pass
-                    
-            if 'Maximum confirmation time:' in line:
-                try:
-                    time_part = line.split(':')[1].strip().split()[0]
-                    stats['maxConfirmationTime'] = float(time_part)
-                except (IndexError, ValueError):
-                    pass
-                    
-            if 'Standard deviation:' in line:
-                try:
-                    time_part = line.split(':')[1].strip().split()[0]
-                    stats['confirmationTimeStdDev'] = float(time_part)
-                except (IndexError, ValueError):
-                    pass
-        
-        return stats
-    except Exception as e:
-        logger.warning(f"Failed to get cluster stats: {e}")
         return {}
 
 def get_stake_activation_status(stake_accounts: List[str]) -> Dict[str, Dict]:
@@ -770,6 +716,18 @@ def compare_output_files(original_file, new_file):
         # If there's an error, assume there are changes to be safe
         return True
 
+def write_json_atomic(path: str, data: Any) -> None:
+    """Write JSON beside the target, then swap it in, so a failure part-way
+    through never leaves a truncated file."""
+    tmp_path = f"{path}.tmp"
+    try:
+        with open(tmp_path, 'w') as f:
+            json.dump(data, f, indent=2)
+        os.replace(tmp_path, path)
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
 def parse_args():
     """Parse command line arguments."""
     parser = argparse.ArgumentParser(description="Fetch comprehensive validator information from X1 Mainnet")
@@ -850,10 +808,6 @@ def main() -> int:
             logger.info("Getting validator tower statistics...")
             get_validator_tower_stats(validators)
         
-        # Step 8: Get cluster statistics
-        logger.info("Getting cluster statistics...")
-        cluster_stats = get_cluster_stats()
-        
         # Step 8: Calculate aggregate statistics
         total_stake = sum(v['activatedStake'] for v in validators)
         active_validators = [v for v in validators if not v.get('delinquent', False)]
@@ -881,7 +835,9 @@ def main() -> int:
                 'averageSkipRate': sum(v['skipRate'] for v in validators) / len(validators) if validators else 0,
                 'averageBlockProductionRate': sum(v['blockProductionRate'] for v in validators) / len(validators) if validators else 0,
                 'averagePerformanceScore': sum(v['performanceScore'] for v in validators) / len(validators) if validators else 0,
-                'clusterStats': cluster_stats
+                # Kept for existing readers. It came from `solana ping`, which
+                # sends real transactions, so it must not be collected here.
+                'clusterStats': {}
             }
         }
         
@@ -891,20 +847,13 @@ def main() -> int:
         # Define single output file
         output_file = os.path.join(OUTPUT_DIR, 'validators.json')
         
-        # Write directly to output file (always overwrite)
-        with open(output_file, 'w') as f:
-            json.dump(output_data, f, indent=2)
+        write_json_atomic(output_file, output_data)
             
         logger.info(f"Successfully saved validator data to {output_file}")
         logger.info(f"Total validators: {len(validators)}")
         logger.info(f"Active validators: {len(active_validators)}")
         logger.info(f"Delinquent validators: {len(delinquent_validators)}")
         logger.info(f"Total stake: {total_stake / 1e9:.2f} SOL")
-        
-        # For GitHub Actions, always indicate we have changes
-        if IN_GITHUB_ACTIONS:
-            with open(os.environ.get('GITHUB_OUTPUT', ''), 'a') as f:
-                f.write("validators_changed=true\n")
                     
     except Exception as e:
         logger.error(f"Fatal error: {e}")
@@ -939,10 +888,4 @@ if __name__ == "__main__":
         # Use the mock backoff
         backoff = MockBackoff()
         
-    exit_code = main()
-    # Always exit with success code (0) in GitHub Actions to prevent workflow failures
-    # when there are no changes to commit
-    if IN_GITHUB_ACTIONS and os.environ.get("ALWAYS_EXIT_ZERO", "true").lower() == "true":
-        sys.exit(0)
-    else:
-        sys.exit(exit_code)
+    sys.exit(main())

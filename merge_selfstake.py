@@ -16,8 +16,8 @@ Run AFTER fetch_validators.py in the GitHub Action workflow:
     - name: Merge self-stake data from x1.ninja
       run: python merge_selfstake.py || true
 
-The merge is best-effort; non-zero exit codes are suppressed in the workflow
-so a transient outage on x1.ninja doesn't block the validator data update.
+The merge is best-effort: a transient outage on x1.ninja shows as a warning on
+the run and doesn't block the validator data update.
 
 Definition of self-stake (per upstream):
   selfStake        = strict + operator-style heuristic
@@ -52,22 +52,29 @@ def fetch_selfstake() -> dict:
         return json.loads(resp.read().decode("utf-8"))
 
 
+def warn(message: str) -> None:
+    """Log to stderr, and as an annotation on the run in GitHub Actions."""
+    print(f"merge_selfstake: {message}", file=sys.stderr)
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        print(f"::warning title=Self-stake not merged::{message}")
+
+
 def merge() -> int:
     if not VALIDATORS_PATH.exists():
-        print(f"merge_selfstake: {VALIDATORS_PATH} not found — skipping", file=sys.stderr)
+        warn(f"{VALIDATORS_PATH} not found — skipping")
         return 0
 
     try:
         upstream = fetch_selfstake()
-    except (urllib.error.URLError, urllib.error.HTTPError, RuntimeError) as e:
-        print(f"merge_selfstake: fetch failed: {e} — skipping", file=sys.stderr)
+    except (OSError, ValueError, RuntimeError) as e:  # URLError is an OSError
+        warn(f"fetch failed: {e} — skipping")
         return 0
 
     self_stake = upstream.get("selfStake") or {}
     self_stake_strict = upstream.get("selfStakeStrict") or {}
     meta = upstream.get("metadata") or {}
     if not self_stake:
-        print("merge_selfstake: empty selfStake map — skipping", file=sys.stderr)
+        warn("empty selfStake map — skipping")
         return 0
 
     with open(VALIDATORS_PATH, "r", encoding="utf-8") as f:
