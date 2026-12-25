@@ -19,6 +19,8 @@ from datetime import datetime, timezone
 import tempfile
 import shutil
 
+import feed
+
 # Check if running in GitHub Actions
 IN_GITHUB_ACTIONS = os.environ.get('GITHUB_ACTIONS') == 'true'
 
@@ -33,6 +35,14 @@ CACHE_DIR = os.environ.get("CACHE_DIR", ".validator_cache")
 OUTPUT_DIR = os.environ.get("OUTPUT_DIR", "public/data")
 MAX_RETRIES = int(os.environ.get("MAX_RETRIES", "3"))
 RETRY_DELAY = int(os.environ.get("RETRY_DELAY", "5"))
+
+MAX_SLOT_LAG = 150  # About a minute
+
+# What each source fills in, and so what is kept when it fails.
+INFO_FIELDS = ['name', 'website', 'details', 'iconUrl', 'keybaseUsername', 'infoAddress']
+NODE_FIELDS = ['version', 'ipAddress', 'ipAddressCensored', 'gossipPort', 'tpuPort', 'rpcPort', 'featureSet', 'shredVersion']
+SLOT_FIELDS = ['slotsBehind', 'timeBehindSeconds']
+SELF_STAKE_FIELDS = ['selfStake', 'selfStakeStrict']
 
 def run_with_retry(func, *args, retries=3, delay=5, **kwargs):
     """Run a function with retries and exponential backoff."""
@@ -274,8 +284,12 @@ def get_validator_info() -> List[Dict]:
         logger.error(f"Failed to get validator info: {e}")
         return []
 
-def get_validators_extended() -> List[Dict]:
-    """Get extended validator information using 'solana validators' command."""
+def get_validators_extended() -> Dict[str, Dict]:
+    """Get extended validator information using 'solana validators' command.
+
+    Raises if the command fails or lists no validators: publishing an empty
+    list would wipe the feed, so the last good file has to stay in place.
+    """
     try:
         output = run_solana_command(["validators", "--output", "json"])
         data = json.loads(output)
@@ -303,10 +317,13 @@ def get_validators_extended() -> List[Dict]:
                 'stakePercent': (validator.get('activatedStake', 0) / average_stake * 100) if average_stake > 0 else 0
             }
         
-        return validators
     except Exception as e:
         logger.error(f"Error getting extended validator info: {e}")
-        return {}
+        raise
+
+    if all(v['delinquent'] for v in validators.values()):
+        raise RuntimeError(f"the validator call returned {len(validators)} validators and none are voting")
+    return validators
 
 def get_gossip_nodes() -> Dict[str, Dict]:
     """Get gossip node information including IP addresses."""
@@ -344,67 +361,6 @@ def get_gossip_nodes() -> Dict[str, Dict]:
         return node_info
     except Exception as e:
         logger.error(f"Error getting gossip nodes: {e}")
-        return {}
-
-def get_cluster_stats() -> Dict:
-    """Get overall cluster statistics using 'solana ping' command."""
-    try:
-        # Run ping command with 5 pings
-        output = run_solana_command(["ping", "-c", "5"], timeout=20)
-        
-        # Parse the output to extract stats
-        stats = {
-            'tps': 0,
-            'averageConfirmationTime': 0,
-            'maxConfirmationTime': 0,
-            'minConfirmationTime': 0,
-            'confirmationTimeStdDev': 0
-        }
-        
-        # Extract stats from output
-        for line in output.split('\n'):
-            line = line.strip()
-            
-            # Look for the TPS line
-            if 'TPS:' in line:
-                try:
-                    tps_part = line.split('TPS:')[1].strip().split()[0]
-                    stats['tps'] = float(tps_part)
-                except (IndexError, ValueError):
-                    pass
-            
-            # Look for confirmation time statistics
-            if 'Average confirmation time:' in line:
-                try:
-                    time_part = line.split(':')[1].strip().split()[0]
-                    stats['averageConfirmationTime'] = float(time_part)
-                except (IndexError, ValueError):
-                    pass
-            
-            if 'Minimum confirmation time:' in line:
-                try:
-                    time_part = line.split(':')[1].strip().split()[0]
-                    stats['minConfirmationTime'] = float(time_part)
-                except (IndexError, ValueError):
-                    pass
-                    
-            if 'Maximum confirmation time:' in line:
-                try:
-                    time_part = line.split(':')[1].strip().split()[0]
-                    stats['maxConfirmationTime'] = float(time_part)
-                except (IndexError, ValueError):
-                    pass
-                    
-            if 'Standard deviation:' in line:
-                try:
-                    time_part = line.split(':')[1].strip().split()[0]
-                    stats['confirmationTimeStdDev'] = float(time_part)
-                except (IndexError, ValueError):
-                    pass
-        
-        return stats
-    except Exception as e:
-        logger.warning(f"Failed to get cluster stats: {e}")
         return {}
 
 def get_stake_activation_status(stake_accounts: List[str]) -> Dict[str, Dict]:
@@ -629,11 +585,12 @@ def merge_all_data(
     
     return validator_list
 
-def get_validator_tower_stats(validators: List[Dict], skip_details: bool = False) -> None:
+def get_validator_tower_stats(validators: List[Dict], current_slot: int = 0, skip_details: bool = False) -> None:
     """Get tower statistics for validators.
     
     Args:
         validators: List of validator data dictionaries
+        current_slot: Slot to measure from
         skip_details: If True, skip detailed calculations to improve performance
     """
     if skip_details:
@@ -642,12 +599,6 @@ def get_validator_tower_stats(validators: List[Dict], skip_details: bool = False
         for validator in validators:
             validator['slotsBehind'] = 0
             validator['timeBehindSeconds'] = 0
-        return
-        
-    # Only get current slot once for all validators (expensive operation)
-    current_slot = get_current_slot()
-    if current_slot <= 0:
-        logger.warning("Failed to get current slot, skipping tower statistics")
         return
         
     logger.info(f"Current slot: {current_slot}, calculating tower statistics...")
@@ -659,7 +610,7 @@ def get_validator_tower_stats(validators: List[Dict], skip_details: bool = False
         # Calculate time since last vote if we have lastVote timestamp
         last_vote = validator.get('lastVote', 0)
         if last_vote > 0:
-            slots_behind = current_slot - last_vote
+            slots_behind = max(0, current_slot - last_vote)
             validator['slotsBehind'] = slots_behind
             # Approximate time (assuming 400ms per slot)
             validator['timeBehindSeconds'] = slots_behind * 0.4
@@ -667,14 +618,22 @@ def get_validator_tower_stats(validators: List[Dict], skip_details: bool = False
             validator['slotsBehind'] = 0
             validator['timeBehindSeconds'] = 0
 
-def get_current_slot() -> int:
-    """Get the current slot of the cluster."""
+def get_current_slot(highest_vote: int) -> int:
+    """Get the current slot, or 0 if the reply can't be right.
+
+    Validators have already voted on `highest_vote`, so the chain is at least
+    that far along. A node a moment behind is corrected to it; one further
+    behind, or answering 0, isn't used.
+    """
     try:
-        output = run_solana_command(["slot"])
-        return int(output.strip())
-    except (ValueError, Exception) as e:
+        slot = int(run_solana_command(["slot"]).strip())
+    except Exception as e:
         logger.warning(f"Failed to get current slot: {e}")
         return 0
+    if slot < highest_vote - MAX_SLOT_LAG:
+        logger.warning(f"Ignoring slot {slot}: validators have already voted on {highest_vote}")
+        return 0
+    return max(slot, highest_vote)
 
 def compare_output_files(original_file, new_file):
     """Compare the original and new output files to determine if there are significant changes.
@@ -807,16 +766,21 @@ def main() -> int:
         return 1
     
     try:
+        output_file = os.path.join(OUTPUT_DIR, 'validators.json')
+        previous = feed.load(output_file)
+
         # Step 1: Get validator info
         logger.info("Fetching validator info...")
-        validator_info_output = run_solana_command(["validator-info", "get"])
-        validator_info = parse_validator_info(validator_info_output)
+        validator_info = get_validator_info()
         logger.info(f"Found {len(validator_info)} validators with info")
         
         # Step 2: Get extended validator data
         logger.info("Fetching extended validator data...")
         validators_extended = get_validators_extended()
         logger.info(f"Found {len(validators_extended)} validators with extended data")
+        if not feed.is_plausible("Validator list", feed.covered(previous['validators'], 'votePubkey'),
+                                 {v['voteAccountPubkey'] for v in validators_extended.values()}):
+            raise RuntimeError("the validator list is suspect")
         
         # Step 3: Get gossip nodes (includes IP addresses)
         logger.info("Fetching gossip node information...")
@@ -842,17 +806,31 @@ def main() -> int:
             leader_schedule
         )
         
-        # Step 7: Get validator tower stats (can be skipped for faster execution)
-        if not IN_GITHUB_ACTIONS and hasattr(args, 'fast') and args.fast:
-            logger.info("Fast mode enabled, skipping detailed tower statistics...")
-            get_validator_tower_stats(validators, skip_details=True)
+        # Step 7: Keep the previous values of any source that failed or fell short
+        now = datetime.now(timezone.utc).isoformat()
+        sources = {}
+        listed = {v['votePubkey'] for v in validators}
+        for source, marker, fields in [
+            ('validatorInfo', 'infoAddress', INFO_FIELDS),
+            ('nodes', 'featureSet', NODE_FIELDS),
+        ]:
+            fresh = feed.is_plausible(source, feed.covered(previous['validators'], marker) & listed,
+                                      feed.covered(validators, marker))
+            if not fresh:
+                feed.keep_previous(validators, previous, fields)
+            sources[source] = feed.source_status(previous, source, fresh, now)
+
+        current_slot = get_current_slot(max(v['lastVote'] for v in validators))
+        if current_slot:
+            fast = not IN_GITHUB_ACTIONS and args.fast
+            get_validator_tower_stats(validators, current_slot, skip_details=fast)
         else:
-            logger.info("Getting validator tower statistics...")
-            get_validator_tower_stats(validators)
-        
-        # Step 8: Get cluster statistics
-        logger.info("Getting cluster statistics...")
-        cluster_stats = get_cluster_stats()
+            feed.keep_previous(validators, previous, SLOT_FIELDS)
+        sources['slot'] = feed.source_status(previous, 'slot', bool(current_slot), now)
+
+        # merge_selfstake.py runs next and replaces these if it can.
+        feed.keep_previous(validators, previous, SELF_STAKE_FIELDS)
+        sources['selfStake'] = feed.source_status(previous, 'selfStake', False, now)
         
         # Step 8: Calculate aggregate statistics
         total_stake = sum(v['activatedStake'] for v in validators)
@@ -863,7 +841,7 @@ def main() -> int:
         output_data = {
             'validators': validators,
             'metadata': {
-                'lastUpdated': datetime.now(timezone.utc).isoformat(),
+                'lastUpdated': now,
                 'network': 'X1 Mainnet',
                 'rpcUrl': RPC_URL,
                 'totalValidators': len(validators),
@@ -874,37 +852,33 @@ def main() -> int:
                 'averageCommission': sum(v['commission'] for v in validators) / len(validators) if validators else 0,
                 'averageStake': total_stake / len(validators) if validators else 0,
                 'averageStakeSOL': (total_stake / len(validators) / 1e9) if validators else 0,
-                'dataCollectionTime': datetime.now(timezone.utc).isoformat(),
-                'currentSlot': get_current_slot()
+                'dataCollectionTime': now,
+                'currentSlot': current_slot or previous['metadata'].get('currentSlot', 0),
+                'sources': sources
             },
             'performance': {
                 'averageSkipRate': sum(v['skipRate'] for v in validators) / len(validators) if validators else 0,
                 'averageBlockProductionRate': sum(v['blockProductionRate'] for v in validators) / len(validators) if validators else 0,
                 'averagePerformanceScore': sum(v['performanceScore'] for v in validators) / len(validators) if validators else 0,
-                'clusterStats': cluster_stats
+                # Kept for existing readers. It came from `solana ping`, which
+                # sends real transactions, so it must not be collected here.
+                'clusterStats': {}
             }
         }
         
+        if 'selfStake' in previous['metadata']:
+            output_data['metadata']['selfStake'] = previous['metadata']['selfStake']
+
         # Ensure output directory exists
         os.makedirs(OUTPUT_DIR, exist_ok=True)
         
-        # Define single output file
-        output_file = os.path.join(OUTPUT_DIR, 'validators.json')
-        
-        # Write directly to output file (always overwrite)
-        with open(output_file, 'w') as f:
-            json.dump(output_data, f, indent=2)
+        feed.write(output_file, output_data)
             
         logger.info(f"Successfully saved validator data to {output_file}")
         logger.info(f"Total validators: {len(validators)}")
         logger.info(f"Active validators: {len(active_validators)}")
         logger.info(f"Delinquent validators: {len(delinquent_validators)}")
         logger.info(f"Total stake: {total_stake / 1e9:.2f} SOL")
-        
-        # For GitHub Actions, always indicate we have changes
-        if IN_GITHUB_ACTIONS:
-            with open(os.environ.get('GITHUB_OUTPUT', ''), 'a') as f:
-                f.write("validators_changed=true\n")
                     
     except Exception as e:
         logger.error(f"Fatal error: {e}")
@@ -939,10 +913,4 @@ if __name__ == "__main__":
         # Use the mock backoff
         backoff = MockBackoff()
         
-    exit_code = main()
-    # Always exit with success code (0) in GitHub Actions to prevent workflow failures
-    # when there are no changes to commit
-    if IN_GITHUB_ACTIONS and os.environ.get("ALWAYS_EXIT_ZERO", "true").lower() == "true":
-        sys.exit(0)
-    else:
-        sys.exit(exit_code)
+    sys.exit(main())

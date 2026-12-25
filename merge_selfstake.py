@@ -16,8 +16,8 @@ Run AFTER fetch_validators.py in the GitHub Action workflow:
     - name: Merge self-stake data from x1.ninja
       run: python merge_selfstake.py || true
 
-The merge is best-effort; non-zero exit codes are suppressed in the workflow
-so a transient outage on x1.ninja doesn't block the validator data update.
+The merge is best-effort: if x1.ninja is down or sends too little, the run shows
+a warning and the previous self-stake values stay, marked as stale.
 
 Definition of self-stake (per upstream):
   selfStake        = strict + operator-style heuristic
@@ -28,8 +28,10 @@ import json
 import sys
 import os
 import urllib.request
-import urllib.error
+from datetime import datetime, timezone
 from pathlib import Path
+
+import feed
 
 ENDPOINT = os.environ.get(
     "CAPY_SELFSTAKE_URL",
@@ -52,48 +54,58 @@ def fetch_selfstake() -> dict:
         return json.loads(resp.read().decode("utf-8"))
 
 
+def warn(message: str) -> None:
+    """Log to stderr, and as an annotation on the run in GitHub Actions."""
+    print(f"merge_selfstake: {message}", file=sys.stderr)
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        print(f"::warning title=Self-stake not merged::{message}")
+
+
+def parse_amounts(amounts) -> dict:
+    """Lamports by vote account, leaving out anything that isn't a number."""
+    parsed = {}
+    for vote, amount in (amounts or {}).items():
+        try:
+            parsed[vote] = int(amount)
+        except (TypeError, ValueError):
+            pass
+    return parsed
+
+
 def merge() -> int:
     if not VALIDATORS_PATH.exists():
-        print(f"merge_selfstake: {VALIDATORS_PATH} not found — skipping", file=sys.stderr)
+        warn(f"{VALIDATORS_PATH} not found — skipping")
         return 0
 
+    # fetch_validators.py carried the previous self-stake values into this file
+    # and marked them stale. They stay unless this reply is good.
+    data = feed.load(str(VALIDATORS_PATH))
+    validators = data["validators"]
     try:
         upstream = fetch_selfstake()
-    except (urllib.error.URLError, urllib.error.HTTPError, RuntimeError) as e:
-        print(f"merge_selfstake: fetch failed: {e} — skipping", file=sys.stderr)
+        self_stake = parse_amounts(upstream.get("selfStake"))
+        self_stake_strict = parse_amounts(upstream.get("selfStakeStrict"))
+        meta = upstream.get("metadata") or {}
+    except Exception as e:  # A dropped connection, an error page, an odd layout
+        warn(f"fetch failed: {e!r}. Keeping the previous values")
         return 0
 
-    self_stake = upstream.get("selfStake") or {}
-    self_stake_strict = upstream.get("selfStakeStrict") or {}
-    meta = upstream.get("metadata") or {}
-    if not self_stake:
-        print("merge_selfstake: empty selfStake map — skipping", file=sys.stderr)
+    listed = {v["votePubkey"] for v in validators}
+    before = {v["votePubkey"] for v in validators if "selfStake" in v}
+    if not feed.is_plausible("Self-stake", before, self_stake.keys() & listed):
+        warn(f"the reply covers {len(self_stake.keys() & listed)} of {len(listed)} validators, "
+             f"against {len(before)} before. Keeping the previous values")
         return 0
 
-    with open(VALIDATORS_PATH, "r", encoding="utf-8") as f:
-        data = json.load(f)
-
-    validators = data.get("validators", [])
-    matched = 0
     for v in validators:
-        vote = v.get("votePubkey")
-        if not vote:
-            continue
-        if vote in self_stake:
-            try:
-                v["selfStake"] = int(self_stake[vote])
-                matched += 1
-            except (TypeError, ValueError):
-                pass
-        if vote in self_stake_strict:
-            try:
-                v["selfStakeStrict"] = int(self_stake_strict[vote])
-            except (TypeError, ValueError):
-                pass
+        v.pop("selfStake", None)
+        if v["votePubkey"] in self_stake:
+            v["selfStake"] = self_stake[v["votePubkey"]]
+        # Optional: x1.ninja doesn't always send this one.
+        if v["votePubkey"] in self_stake_strict:
+            v["selfStakeStrict"] = self_stake_strict[v["votePubkey"]]
 
     # Top-level metadata block — informative, not load-bearing.
-    if "metadata" not in data or not isinstance(data["metadata"], dict):
-        data["metadata"] = {}
     data["metadata"]["selfStake"] = {
         "source": upstream.get("source"),
         "definition": upstream.get("definition"),
@@ -105,15 +117,12 @@ def merge() -> int:
         "totalLamportsStrict": meta.get("totalLamportsStrict"),
     }
 
-    # Atomic-ish write: write to tmp then rename.
-    tmp_path = VALIDATORS_PATH.with_suffix(".json.tmp")
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
-        f.write("\n")
-    tmp_path.replace(VALIDATORS_PATH)
+    now = datetime.now(timezone.utc).isoformat()
+    data["metadata"].setdefault("sources", {})["selfStake"] = feed.source_status(data, "selfStake", True, now)
+    feed.write(str(VALIDATORS_PATH), data)
 
     print(
-        f"merge_selfstake: enriched {matched}/{len(validators)} validators "
+        f"merge_selfstake: enriched {len(self_stake.keys() & listed)}/{len(validators)} validators "
         f"from {upstream.get('source')} "
         f"(scanner ran {meta.get('lastUpdated')})",
     )
