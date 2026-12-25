@@ -17,16 +17,33 @@ https://raw.githubusercontent.com/TreeCityWes/x1-val-stats/refs/heads/main/publi
 
 `validators` has one entry per validator, largest stake first. `metadata` has totals and timestamps, and `performance` has averages. Stake amounts are in lamports (1 XNT = 1,000,000,000 lamports).
 
-**These fields aren't collected yet and are always 0 or blank:** `skipRate`, `stakePercent`, `leaderSlots`, `blocksProduced`, `skippedSlots`, `totalSlots`, `blockProductionRate`, `upcomingLeaderSlots`, `ipAddress`, `ipAddressCensored`, `gossipPort`, `tpuPort`, `rpcPort` and `shredVersion`. Don't read them as real zeros.
+### Unknown values
 
-Two more to read with care:
+Fields are never null or missing. When a value can't be known:
 
-- `uptimePercent` is 100 for a validator that is voting and 0 for one that isn't. It isn't measured uptime.
-- `credits` is 0 for a validator that hasn't earned credits in the current epoch.
+- numbers are `-1`, except the ports, `featureSet` and `shredVersion`, which are `0`
+- text is blank, except `version`, which is `unknown`
+- the field is listed in that validator's `unknownFields`
+
+**Check for `-1` before showing or averaging a number.** `skipRate` is `-1` for a validator that had no leader slots to skip.
+
+### Fields to read with care
+
+| Field | Meaning |
+|---|---|
+| `skipRate`, `blockProductionRate` | Percent of leader slots, 0 to 100 |
+| `totalSlots`, `leaderSlots`, `blocksProduced`, `skippedSlots` | Counts over the last epoch's worth of slots, about a day. The exact range is in `metadata.sources.blockProduction`. |
+| `stakePercent` | Percent of all stake on the network |
+| `performanceScore` | 100, less 20 if the validator isn't voting and 0.8 for each percent of slots skipped |
+| `uptimePercent` | 100 if the validator is voting, 0 if not. It isn't measured uptime. |
+| `credits` | 0 if the validator hasn't earned credits in the current epoch |
+| `tpuPort` | The QUIC port, which X1 nodes now use for transactions |
+| `ipAddressCensored` | IP address with the end hidden. `ipAddress` is always blank, on purpose. |
+| `upcomingLeaderSlots` | Not collected, so always `-1` |
 
 ## Run it yourself
 
-You need Python 3.8+ and the Solana CLI (the Action uses v1.18.25). There are no Python packages to install.
+You need Python 3.8 or newer. There is nothing else to install.
 
 ```bash
 python fetch_validators.py --rpc-url https://rpc.mainnet.x1.xyz
@@ -38,7 +55,8 @@ It only reads from the network, and needs no wallet.
 |---|---|---|
 | `--rpc-url` | `RPC_URL` | `https://rpc.mainnet.x1.xyz` |
 | `--output-dir` | `OUTPUT_DIR` | `public/data` |
-| `--fast` | | Off. Skips `slotsBehind` and `timeBehindSeconds`, leaving them 0. |
+| | `MAX_RETRIES` | `3` attempts per RPC call |
+| | `RETRY_DELAY` | `5` seconds before the first retry, doubling each time |
 
 ## Tests
 
@@ -46,7 +64,7 @@ It only reads from the network, and needs no wallet.
 python -m unittest discover -s tests -v
 ```
 
-The tests use made-up data and need neither the network nor the Solana CLI.
+The tests use made-up data and don't need the network.
 
 ## Cloning
 
