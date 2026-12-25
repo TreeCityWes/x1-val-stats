@@ -1,916 +1,374 @@
 #!/usr/bin/env python3
-"""Fetch comprehensive validator information from X1 Mainnet and save to JSON file.
-This script gathers extensive data including performance metrics, network info, and more.
+"""Fetch X1 mainnet validator data over read-only RPC and save it as JSON.
+
+Other sites read the output, so keep existing field names and types. Never
+publish null or leave a field out: known consumers do arithmetic on these
+fields and break. A number that can't be known is UNKNOWN (-1), or 0 for ports
+and IDs that are never 0; text is blank. Each validator's `unknownFields` lists
+which ones that applies to.
+
+A bad reply from one source must not replace good published values: see feed.py.
 """
 
+import argparse
+import http.client
+import ipaddress
 import json
-import subprocess
-import os
 import logging
+import os
 import sys
 import time
-import hashlib
-from pathlib import Path
-import argparse
-import re
-from typing import Dict, List, Optional, Any, Tuple, Set
-import concurrent.futures
+import urllib.request
 from datetime import datetime, timezone
-import tempfile
-import shutil
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import feed
 
-# Check if running in GitHub Actions
-IN_GITHUB_ACTIONS = os.environ.get('GITHUB_ACTIONS') == 'true'
-
-# Configure logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
-# Configuration from environment variables or defaults
 RPC_URL = os.environ.get("RPC_URL", "https://rpc.mainnet.x1.xyz")
-MAX_WORKERS = int(os.environ.get("MAX_WORKERS", "10"))
-CACHE_DIR = os.environ.get("CACHE_DIR", ".validator_cache")
 OUTPUT_DIR = os.environ.get("OUTPUT_DIR", "public/data")
 MAX_RETRIES = int(os.environ.get("MAX_RETRIES", "3"))
 RETRY_DELAY = int(os.environ.get("RETRY_DELAY", "5"))
+TIMEOUT_SEC = 60
 
+CONFIG_PROGRAM = "Config1111111111111111111111111111111111111"
+CONFIRMED = {"commitment": "confirmed"}
+SECONDS_PER_SLOT = 0.4
 MAX_SLOT_LAG = 150  # About a minute
+UNKNOWN = -1
 
 # What each source fills in, and so what is kept when it fails.
-INFO_FIELDS = ['name', 'website', 'details', 'iconUrl', 'keybaseUsername', 'infoAddress']
-NODE_FIELDS = ['version', 'ipAddress', 'ipAddressCensored', 'gossipPort', 'tpuPort', 'rpcPort', 'featureSet', 'shredVersion']
-SLOT_FIELDS = ['slotsBehind', 'timeBehindSeconds']
-SELF_STAKE_FIELDS = ['selfStake', 'selfStakeStrict']
+INFO_FIELDS = ["name", "website", "details", "iconUrl", "keybaseUsername", "infoAddress"]
+NODE_FIELDS = ["version", "ipAddressCensored", "gossipPort", "tpuPort", "rpcPort", "featureSet", "shredVersion"]
+SLOT_FIELDS = ["slotsBehind", "timeBehindSeconds"]
+BLOCK_FIELDS = ["totalSlots", "leaderSlots", "blocksProduced", "skippedSlots", "skipRate", "blockProductionRate"]
+SELF_STAKE_FIELDS = ["selfStake", "selfStakeStrict"]
 
-def run_with_retry(func, *args, retries=3, delay=5, **kwargs):
-    """Run a function with retries and exponential backoff."""
-    attempt = 0
-    last_exception = None
-    
-    while attempt < retries:
+
+def rpc_call(method: str, params: Optional[list] = None) -> Any:
+    """Call a JSON-RPC method, retrying with a growing delay."""
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params or []}).encode()
+    for attempt in range(1, MAX_RETRIES + 1):
         try:
-            return func(*args, **kwargs)
-        except Exception as e:
-            last_exception = e
-            wait_time = delay * (2 ** attempt)
-            logger.warning(f"Attempt {attempt+1}/{retries} failed: {e}. Retrying in {wait_time}s...")
-            time.sleep(wait_time)
-            attempt += 1
-    
-    # If we reach here, all retries failed
-    logger.error(f"All {retries} attempts failed. Last error: {last_exception}")
-    raise last_exception
+            request = urllib.request.Request(
+                RPC_URL, data=body,
+                headers={"Content-Type": "application/json", "User-Agent": "validator-stats/2"},
+            )
+            with urllib.request.urlopen(request, timeout=TIMEOUT_SEC) as response:
+                answer = json.loads(response.read().decode("utf-8"))
+            if not isinstance(answer, dict) or answer.get("result") is None:
+                raise RuntimeError(f"no result in the reply: {str(answer)[:200]}")
+            return answer["result"]
+        # URLError and most dropped connections are OSErrors. A connection
+        # dropped part-way through a reply is an HTTPException.
+        except (OSError, http.client.HTTPException, ValueError, RuntimeError) as e:
+            if attempt == MAX_RETRIES:
+                raise RuntimeError(f"{method} failed after {attempt} attempts: {e}") from e
+            delay = RETRY_DELAY * 2 ** (attempt - 1)
+            logger.warning(f"{method} attempt {attempt}/{MAX_RETRIES} failed: {e}. Retrying in {delay}s")
+            time.sleep(delay)
 
-def get_cache_path(command_name: str, command_args: str = "") -> Path:
-    """Get path to a cached result file using descriptive names.
-    
-    Args:
-        command_name: Base name of the command (e.g., 'validator-info')
-        command_args: Optional arguments to make the filename more specific
-    """
-    cache_dir = Path(CACHE_DIR)
-    cache_dir.mkdir(exist_ok=True)
-    
-    # Clean the args to create a valid filename
-    if command_args:
-        # Replace invalid filename chars
-        cleaned_args = re.sub(r'[^a-zA-Z0-9_-]', '_', command_args)
-        # Limit length
-        if len(cleaned_args) > 50:
-            cleaned_args = cleaned_args[:50]
-        filename = f"{command_name}_{cleaned_args}.json"
-    else:
-        filename = f"{command_name}.json"
-        
-    return cache_dir / filename
 
-def get_cached_result(command: List[str]) -> Optional[str]:
-    """Get cached result for a command if it exists and is recent."""
-    # Extract the base command and args for a descriptive filename
-    if not command:
-        return None
-        
-    base_command = command[0] if len(command) > 0 else "unknown"
-    command_args = "_".join(command[1:3]) if len(command) > 1 else ""
-    
-    cache_path = get_cache_path(base_command, command_args)
-    
-    # Check if cache exists and is recent (less than 1 hour old)
-    if cache_path.exists():
-        cache_age = time.time() - cache_path.stat().st_mtime
-        if cache_age < 3600:  # 1 hour in seconds
-            try:
-                with open(cache_path, 'r') as f:
-                    return f.read()
-            except Exception as e:
-                logger.warning(f"Failed to read cache: {e}")
-    
-    return None
+def try_source(source: str, fetch: Callable[[], Any], fallback: Any) -> Any:
+    """Fetch one source, or return the fallback so the others still update."""
+    try:
+        return fetch()
+    except Exception as e:  # The call failed, or the reply had an odd layout
+        logger.warning(f"{source} is unavailable: {e!r}")
+        return fallback
+
+
+def split_address(address: Optional[str]) -> Tuple[str, int]:
+    """Split "1.2.3.4:8001" or "[2001:db8::1]:8001". Returns ("", 0) if absent."""
+    host, _, port = (address or "").rpartition(":")
+    return (host.strip("[]"), int(port)) if host and port.isdigit() else ("", 0)
+
 
 def censor_ip(ip: str) -> str:
-    """Censor an IP address for privacy by replacing the last octet with X's.
-    
-    Args:
-        ip: The IP address to censor
-        
-    Returns:
-        Censored IP address with last octet replaced by X's
-    """
-    if not ip or '.' not in ip:
-        return ip
-        
-    parts = ip.split('.')
-    if len(parts) == 4:  # IPv4
-        return f"{parts[0]}.{parts[1]}.{parts[2]}.XXX"
-    return ip  # Return original if not IPv4
-
-def save_to_cache(command: List[str], result: str) -> None:
-    """Save command result to cache using descriptive filenames."""
+    """Hide the part of an address that identifies one machine. Anything that
+    isn't an IP address becomes blank rather than being published as is."""
     try:
-        os.makedirs(CACHE_DIR, exist_ok=True)
-        
-        # Create a more descriptive filename based on the command
-        if command and len(command) > 1:
-            # Base filename on the command name and first arg
-            base_name = f"solana_{command[0]}"
-            if len(command) > 1 and command[1] != "--url":
-                base_name += f"_{command[1]}"
-            
-            # Add MD5 hash for remaining args if needed
-            if len(command) > 2:
-                args_hash = hashlib.md5(' '.join(command[2:]).encode()).hexdigest()[:8]
-                base_name += f"_{args_hash}"
-        else:
-            # Fallback to MD5 hash if command structure is unexpected
-            base_name = f"cmd_{hashlib.md5(' '.join(command).encode()).hexdigest()[:16]}"
-        
-        cache_path = os.path.join(CACHE_DIR, f"{base_name}.json")
-        
-        # For validator-info get, try to format the output as proper JSON if it's not already
-        if command[0] == "validator-info" and command[1] == "get" and not result.strip().startswith('['):
-            try:
-                parsed_data = parse_validator_info(result)
-                with open(cache_path, 'w') as f:
-                    json.dump(parsed_data, f, indent=2)
-                logger.debug(f"Cached validator-info as formatted JSON to {cache_path}")
-                return
-            except Exception as e:
-                logger.warning(f"Failed to format validator-info as JSON: {e}")
-        
-        with open(cache_path, 'w') as f:
-            f.write(result)
-        logger.debug(f"Cached result to {cache_path}")
-    except Exception as e:
-        logger.warning(f"Failed to cache result: {e}")
+        parsed = ipaddress.ip_address(ip)
+    except ValueError:
+        return ""
+    if parsed.version == 4:
+        return ".".join(ip.split(".")[:3]) + ".XXX"
+    groups = [format(int(group, 16), "x") for group in parsed.exploded.split(":")[:2]]
+    return ":".join(groups) + ":XXX"
 
-def run_solana_command(args: List[str], timeout: int = 30) -> str:
-    """Run a solana CLI command and return the output."""
-    cmd = ["solana"] + args + ["--url", RPC_URL]
-    
-    # Try to get cached result first
-    cached_result = get_cached_result(cmd)
-    if cached_result:
-        logger.debug(f"Using cached result for: {' '.join(cmd)}")
-        return cached_result
-    
-    try:
-        logger.debug(f"Running command: {' '.join(cmd)}")
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=True)
-        output = result.stdout
-        
-        # Save to cache
-        save_to_cache(cmd, output)
-        
-        return output
-    except subprocess.TimeoutExpired:
-        logger.error(f"Command timed out after {timeout}s: {' '.join(cmd)}")
-        raise
-    except subprocess.CalledProcessError as e:
-        logger.error(f"Command failed with exit code {e.returncode}: {' '.join(cmd)}")
-        logger.error(f"Error output: {e.stderr}")
-        raise
-    except FileNotFoundError:
-        logger.error(f"Solana CLI not found. If on Windows, please run this script in WSL where Solana is installed.")
-        logger.error(f"WSL installation guide: https://docs.solana.com/cli/install-solana-cli-tools")
-        raise
-    except Exception as e:
-        logger.error(f"Failed to run command: {e}")
-        raise
 
-def parse_validator_info(output: str) -> List[Dict]:
-    """Parse the output of 'solana validator-info get' command.
-    
-    Converts the text output with indentation and colons into a proper JSON structure.
-    """
-    # Check if output is already in JSON format
-    if output.strip().startswith('[') and output.strip().endswith(']'):
-        try:
-            return json.loads(output)
-        except json.JSONDecodeError:
-            logger.warning("Cached validator info is not valid JSON despite starting with '['. Will parse manually.")
-    
-    validators = []
-    current_validator = None
-    
-    for line in output.split('\n'):
-        line = line.strip()
-        if not line:
+def get_validator_info() -> Dict[str, Dict]:
+    """Names, websites and icons that operators published, by identity."""
+    info = {}
+    for account in rpc_call("getProgramAccounts", [CONFIG_PROGRAM, {"encoding": "jsonParsed", **CONFIRMED}]):
+        data = account["account"]["data"]
+        # Other config accounts come back as raw bytes instead of a dict.
+        parsed = data.get("parsed", {}) if isinstance(data, dict) else {}
+        if parsed.get("type") != "validatorInfo":
             continue
-            
-        # Match validator identity line
-        if line.startswith('Validator Identity:'):
-            if current_validator:
-                validators.append(current_validator)
-            identity = line.split(':', 1)[1].strip()
-            current_validator = {
-                'identityPubkey': identity,
-                'name': f'Validator {identity[:8]}',  # Default name
-                'website': '',
-                'details': '',
-                'iconUrl': '',
-                'infoAddress': '',
-                'keybaseUsername': ''
-            }
-        
-        # Match other fields
-        elif current_validator and ':' in line:
-            key, value = line.split(':', 1)
-            key = key.strip()
-            value = value.strip()
-            
-            if key == 'Info Address':
-                current_validator['infoAddress'] = value
-            elif key == 'Name':
-                current_validator['name'] = value
-            elif key == 'Website':
-                current_validator['website'] = value
-            elif key == 'Details':
-                current_validator['details'] = value
-            elif key == 'Icon Url':
-                current_validator['iconUrl'] = value
-            elif key == 'Keybase Username':
-                current_validator['keybaseUsername'] = value
-    
-    # Don't forget the last validator
-    if current_validator:
-        validators.append(current_validator)
-    
-    # Save the parsed data as proper JSON for future use
-    if validators:
-        cache_path = get_cache_path("validator-info", "get")
-        with open(cache_path, 'w') as f:
-            json.dump(validators, f, indent=2)
-        logger.info(f"Saved parsed validator info as JSON to {cache_path}")
-    
-    return validators
-
-def get_validator_info() -> List[Dict]:
-    """Get validator info using 'solana validator-info get' command.
-    
-    Returns the data as a properly structured JSON list of validator objects.
-    """
-    try:
-        output = run_solana_command(["validator-info", "get"])
-        parsed_info = parse_validator_info(output)
-        
-        # If we didn't get any validators, something went wrong
-        if not parsed_info:
-            logger.warning("No validators found in validator-info output")
-            
-        return parsed_info
-    except Exception as e:
-        logger.error(f"Failed to get validator info: {e}")
-        return []
-
-def get_validators_extended() -> Dict[str, Dict]:
-    """Get extended validator information using 'solana validators' command.
-
-    Raises if the command fails or lists no validators: publishing an empty
-    list would wipe the feed, so the last good file has to stay in place.
-    """
-    try:
-        output = run_solana_command(["validators", "--output", "json"])
-        data = json.loads(output)
-        
-        validators = {}
-        
-        # Extract average stake info
-        average_stake = data.get('averageStake', 0)
-        
-        # Process validators
-        for validator in data.get('validators', []):
-            identity = validator.get('identityPubkey', '')
-            validators[identity] = {
-                'identityPubkey': identity,
-                'voteAccountPubkey': validator.get('voteAccountPubkey', ''),
-                'commission': validator.get('commission', 0),
-                'lastVote': validator.get('lastVote', 0),
-                'rootSlot': validator.get('rootSlot', 0),
-                'credits': validator.get('credits', 0),
-                'epochCredits': validator.get('epochCredits', 0),
-                'activatedStake': validator.get('activatedStake', 0),
-                'version': validator.get('version', 'unknown'),
-                'delinquent': validator.get('delinquent', False),
-                'skipRate': validator.get('skipRate', 0),
-                'stakePercent': (validator.get('activatedStake', 0) / average_stake * 100) if average_stake > 0 else 0
-            }
-        
-    except Exception as e:
-        logger.error(f"Error getting extended validator info: {e}")
-        raise
-
-    if all(v['delinquent'] for v in validators.values()):
-        raise RuntimeError(f"the validator call returned {len(validators)} validators and none are voting")
-    return validators
-
-def get_gossip_nodes() -> Dict[str, Dict]:
-    """Get gossip node information including IP addresses."""
-    try:
-        output = run_solana_command(["gossip", "--output", "json"])
-        nodes = json.loads(output)
-        
-        node_info = {}
-        for node in nodes:
-            identity = node.get('identityPubkey', '')
-            if identity:
-                # Extract IP and port from gossip address
-                gossip = node.get('gossip', '')
-                ip_address = ''
-                port = 0
-                
-                if gossip and ':' in gossip:
-                    parts = gossip.rsplit(':', 1)
-                    ip_address = parts[0]
-                    try:
-                        port = int(parts[1])
-                    except:
-                        port = 0
-                
-                node_info[identity] = {
-                    'ipAddress': ip_address,
-                    'gossipPort': port,
-                    'tpuPort': node.get('tpu', '').split(':')[-1] if ':' in node.get('tpu', '') else 0,
-                    'rpcPort': node.get('rpc', '').split(':')[-1] if ':' in node.get('rpc', '') else 0,
-                    'version': node.get('version', 'unknown'),
-                    'featureSet': node.get('featureSet', 0),
-                    'shredVersion': node.get('shredVersion', 0)
-                }
-        
-        return node_info
-    except Exception as e:
-        logger.error(f"Error getting gossip nodes: {e}")
-        return {}
-
-def get_stake_activation_status(stake_accounts: List[str]) -> Dict[str, Dict]:
-    """Get stake activation status for a list of stake accounts."""
-    activation_info = {}
-    
-    for account in stake_accounts:
-        try:
-            output = run_solana_command(["stake-account", account, "--output", "json"], timeout=10)
-            data = json.loads(output)
-            
-            if 'stake' in data:
-                stake_info = data['stake']
-                activation_info[account] = {
-                    'state': stake_info.get('state', 'unknown'),
-                    'active': stake_info.get('active', 0),
-                    'inactive': stake_info.get('inactive', 0),
-                    'activating': stake_info.get('activating', 0),
-                    'deactivating': stake_info.get('deactivating', 0),
-                    'delegatedVote': stake_info.get('delegatedVote', '')
-                }
-        except Exception as e:
-            logger.debug(f"Failed to get stake info for {account}: {e}")
-            
-    return activation_info
-
-def get_vote_account_info(vote_pubkey: str) -> Dict:
-    """Get detailed vote account information."""
-    try:
-        output = run_solana_command(["vote-account", vote_pubkey, "--output", "json"], timeout=10)
-        data = json.loads(output)
-        
-        return {
-            'commission': data.get('commission', 0),
-            'rootSlot': data.get('rootSlot', 0),
-            'lastVote': data.get('lastVote', 0),
-            'epochCredits': data.get('epochCredits', []),
-            'votes': len(data.get('votes', [])),
-            'epochVoteAccount': data.get('epochVoteAccount', False),
-            'authorizedVoter': data.get('authorizedVoter', ''),
-            'authorizedWithdrawer': data.get('authorizedWithdrawer', ''),
-            'nodePubkey': data.get('nodePubkey', '')
-        }
-    except Exception as e:
-        logger.debug(f"Failed to get vote account info for {vote_pubkey}: {e}")
-        return {}
-
-def get_block_production() -> Dict:
-    """Get block production statistics."""
-    try:
-        output = run_solana_command(["block-production", "--output", "json"])
-        data = json.loads(output)
-        
-        # Handle different response formats
-        if isinstance(data, list):
-            # Convert list format to dictionary format
-            result = {}
-            for item in data:
-                if isinstance(item, dict) and 'identityPubkey' in item:
-                    result[item['identityPubkey']] = item
-            return {'validators': result}
-        elif isinstance(data, dict) and 'validators' in data:
-            return data
-        else:
-            logger.warning(f"Unexpected block production format: {data}")
-            return {'validators': {}}
-    except Exception as e:
-        logger.error(f"Error getting block production: {e}")
-        return {'validators': {}}
-
-def get_leader_schedule() -> Dict:
-    """Stub function that returns empty dict since we're skipping leader schedule."""
-    logger.info("Skipping leader schedule to save space")
-    return {}
-
-def merge_all_data(
-    validator_info: List[Dict],
-    validators_extended: Dict[str, Dict],
-    gossip_nodes: Dict[str, Dict],
-    block_production: Dict,
-    leader_schedule: Dict
-) -> List[Dict]:
-    """Merge all collected data into comprehensive validator records."""
-    
-    # Start with extended validator data as base
-    merged = {}
-    
-    # Add all validators from extended data
-    for identity, data in validators_extended.items():
-        merged[identity] = {
-            'identityPubkey': identity,
-            'votePubkey': data.get('voteAccountPubkey', ''),
-            'name': f'Validator {identity[:8]}',
-            'website': '',
-            'details': '',
-            'iconUrl': '',
-            'keybaseUsername': '',
-            'commission': data.get('commission', 0),
-            'activatedStake': data.get('activatedStake', 0),
-            'stakePercent': data.get('stakePercent', 0),
-            'lastVote': data.get('lastVote', 0),
-            'rootSlot': data.get('rootSlot', 0),
-            'credits': data.get('credits', 0),
-            'epochCredits': data.get('epochCredits', 0),
-            'version': data.get('version', 'unknown'),
-            'delinquent': data.get('delinquent', False),
-            'skipRate': data.get('skipRate', 0),
-            # Network info
-            'ipAddress': '',
-            'ipAddressCensored': '',
-            'gossipPort': 0,
-            'tpuPort': 0,
-            'rpcPort': 0,
-            'slotsBehind': 0,
-            'timeBehindSeconds': 0,
-            'featureSet': 0,
-            'shredVersion': 0,
-            # Block production
-            'totalSlots': 0,
-            'leaderSlots': 0,
-            'blocksProduced': 0,
-            'skippedSlots': 0,
-            'skipRate': 0,
-            'blockProductionRate': 0,
-            # Leader schedule
-            'upcomingLeaderSlots': 0,
-            # Performance metrics
-            'performanceScore': 0,
-            'uptimePercent': 0
-        }
-    
-    # Merge validator info
-    for info in validator_info:
-        identity = info['identityPubkey']
-        if identity in merged:
-            merged[identity].update({
-                'name': info.get('name', merged[identity]['name']),
-                'website': info.get('website', ''),
-                'details': info.get('details', ''),
-                'iconUrl': info.get('iconUrl', ''),
-                'keybaseUsername': info.get('keybaseUsername', ''),
-                'infoAddress': info.get('infoAddress', '')
-            })
-    
-    # Merge gossip node info
-    for identity, node_data in gossip_nodes.items():
-        if identity in merged:
-            ip = node_data.get('ipAddress', '')
-            merged[identity].update({
-                'ipAddress': ip,
-                'ipAddressCensored': censor_ip(ip),
-                'gossipPort': node_data.get('gossipPort', 0),
-                'tpuPort': node_data.get('tpuPort', 0),
-                'rpcPort': node_data.get('rpcPort', 0),
-                'version': node_data.get('version', merged[identity].get('version', 'unknown')),
-                'featureSet': node_data.get('featureSet', 0),
-                'shredVersion': node_data.get('shredVersion', 0)
-            })
-    
-    # Process block production
-    try:
-        block_production = get_block_production()
-    except Exception as e:
-        logger.warning(f"Failed to get block production: {e}")
-        block_production = {'validators': {}}
-    
-    if 'validators' in block_production:
-        for identity, data in block_production['validators'].items():
-            if identity in merged:
-                # Add block production data
-                total_slots = data.get('total', 0)
-                leader_slots = data.get('leaderSlots', 0)
-                blocks_produced = data.get('blocksProduced', 0)
-                
-                # Handle case where values might be None
-                if leader_slots is None:
-                    leader_slots = 0
-                if blocks_produced is None:
-                    blocks_produced = 0
-                    
-                skipped_slots = leader_slots - blocks_produced
-                skip_rate = skipped_slots / leader_slots if leader_slots > 0 else 0
-                block_production_rate = blocks_produced / leader_slots if leader_slots > 0 else 0
-                
-                merged[identity]['totalSlots'] = total_slots
-                merged[identity]['leaderSlots'] = leader_slots
-                merged[identity]['blocksProduced'] = blocks_produced
-                merged[identity]['skippedSlots'] = skipped_slots
-                merged[identity]['skipRate'] = skip_rate
-                merged[identity]['blockProductionRate'] = block_production_rate
-    
-    # Skip leader schedule processing
-    for validator in merged.values():
-        validator['leaderSlots'] = 0
-    
-    # Calculate performance scores
-    for identity, validator in merged.items():
-        # Simple performance score based on various metrics
-        score = 100
-        
-        # Deduct for high skip rate
-        score -= validator.get('skipRate', 0) * 0.5
-        
-        # Deduct for being delinquent
-        if validator.get('delinquent', False):
-            score -= 20
-        
-        # Deduct for low block production rate
-        if validator.get('leaderSlots', 0) > 0:
-            prod_rate = validator.get('blocksProduced', 0) / validator.get('leaderSlots', 0) * 100
-            score -= (100 - prod_rate) * 0.3
-        
-        # Ensure score is between 0 and 100
-        validator['performanceScore'] = max(0, min(100, score))
-        
-        # Calculate uptime (simplified - based on delinquent status and last vote)
-        validator['uptimePercent'] = 0 if validator.get('delinquent', False) else 100
-    
-    # Convert to list and sort by stake
-    validator_list = list(merged.values())
-    validator_list.sort(key=lambda x: x['activatedStake'], reverse=True)
-    
-    return validator_list
-
-def get_validator_tower_stats(validators: List[Dict], current_slot: int = 0, skip_details: bool = False) -> None:
-    """Get tower statistics for validators.
-    
-    Args:
-        validators: List of validator data dictionaries
-        current_slot: Slot to measure from
-        skip_details: If True, skip detailed calculations to improve performance
-    """
-    if skip_details:
-        logger.info("Skipping detailed tower statistics calculation for better performance")
-        # Just ensure basic fields exist without doing expensive calculations
-        for validator in validators:
-            validator['slotsBehind'] = 0
-            validator['timeBehindSeconds'] = 0
-        return
-        
-    logger.info(f"Current slot: {current_slot}, calculating tower statistics...")
-    for validator in validators:
-        identity = validator.get('identityPubkey', '')
-        if not identity:
+        keys = parsed["info"]["keys"]
+        # The second key identifies the validator, and has to be a signer.
+        if len(keys) < 2 or not keys[1].get("signer"):
             continue
-            
-        # Calculate time since last vote if we have lastVote timestamp
-        last_vote = validator.get('lastVote', 0)
-        if last_vote > 0:
-            slots_behind = max(0, current_slot - last_vote)
-            validator['slotsBehind'] = slots_behind
-            # Approximate time (assuming 400ms per slot)
-            validator['timeBehindSeconds'] = slots_behind * 0.4
-        else:
-            validator['slotsBehind'] = 0
-            validator['timeBehindSeconds'] = 0
+        published = parsed["info"].get("configData") or {}
+        text = {key: value.strip() for key, value in published.items() if isinstance(value, str)}
+        info[keys[1]["pubkey"]] = {
+            "name": text.get("name") or "(not set)",
+            "website": text.get("website", ""),
+            "details": text.get("details", ""),
+            "iconUrl": text.get("iconUrl", ""),
+            "keybaseUsername": text.get("keybaseUsername", ""),
+            "infoAddress": account["pubkey"],
+        }
+    return info
+
+
+def get_nodes() -> Dict[str, Dict]:
+    """Software and addresses of the nodes on the network, by identity."""
+    return {node["pubkey"]: node for node in rpc_call("getClusterNodes")}
+
+
+def is_recent(slot: int, highest_vote: int) -> bool:
+    """Whether a slot can be current. Validators have already voted on
+    `highest_vote`, so the chain is at least that far along."""
+    return slot >= highest_vote - MAX_SLOT_LAG
+
 
 def get_current_slot(highest_vote: int) -> int:
-    """Get the current slot, or 0 if the reply can't be right.
+    slot = rpc_call("getSlot", [CONFIRMED])
+    if not is_recent(slot, highest_vote):
+        raise RuntimeError(f"slot {slot} is out of date: validators have already voted on {highest_vote}")
+    return max(slot, highest_vote)  # The node may be a moment behind
 
-    Validators have already voted on `highest_vote`, so the chain is at least
-    that far along. A node a moment behind is corrected to it; one further
-    behind, or answering 0, isn't used.
+
+def get_block_production(epoch_info: Dict) -> Dict:
+    """Leader slots and blocks over the last epoch's worth of slots.
+
+    A rolling window, because an epoch lasts about a day: early in one, a single
+    missed turn would look like a very high skip rate.
     """
-    try:
-        slot = int(run_solana_command(["slot"]).strip())
-    except Exception as e:
-        logger.warning(f"Failed to get current slot: {e}")
-        return 0
-    if slot < highest_vote - MAX_SLOT_LAG:
-        logger.warning(f"Ignoring slot {slot}: validators have already voted on {highest_vote}")
-        return 0
-    return max(slot, highest_vote)
+    latest_slot = epoch_info["absoluteSlot"]
+    wanted_first = max(0, latest_slot - epoch_info["slotsInEpoch"] + 1)
+    value = rpc_call("getBlockProduction", [{"range": {"firstSlot": wanted_first}, **CONFIRMED}])["value"]
+    by_identity, first_slot, last_slot = value["byIdentity"], value["range"]["firstSlot"], value["range"]["lastSlot"]
+    if first_slot != wanted_first or not is_recent(last_slot, latest_slot):
+        raise RuntimeError(f"asked for slots {wanted_first} to {latest_slot}, got {first_slot} to {last_slot}")
+    # Every slot has exactly one leader, so a complete reply adds up. Without
+    # this, a validator left out by mistake would look like it had none.
+    assigned = sum(leader_slots for leader_slots, _ in by_identity.values())
+    if assigned != last_slot - first_slot + 1:
+        raise RuntimeError(f"the reply accounts for {assigned} of {last_slot - first_slot + 1} slots")
+    return {"firstSlot": first_slot, "lastSlot": last_slot, "byIdentity": by_identity}
 
-def compare_output_files(original_file, new_file):
-    """Compare the original and new output files to determine if there are significant changes.
-    
-    Returns:
-        bool: True if there are significant changes, False otherwise.
-    """
-    # If original doesn't exist, consider it changed
-    if not os.path.exists(original_file):
-        return True
-        
-    try:
-        # Load both files
-        with open(original_file, 'r') as f:
-            original_data = json.load(f)
-        with open(new_file, 'r') as f:
-            new_data = json.load(f)
-            
-        # Check metadata for timestamp changes (don't consider these significant)
-        if 'metadata' in original_data and 'metadata' in new_data:
-            # Make a copy with time-based fields standardized
-            original_meta = dict(original_data['metadata'])
-            new_meta = dict(new_data['metadata'])
-            
-            # Fields that change with time but don't represent real data changes
-            time_fields = ['lastUpdated', 'dataCollectionTime']
-            for field in time_fields:
-                if field in original_meta:
-                    original_meta[field] = 'standardized'
-                if field in new_meta:
-                    new_meta[field] = 'standardized'
-                    
-            # Significant change in metadata other than timestamps
-            if original_meta != new_meta:
-                # Compare validator counts and stakes (important metrics)
-                if (original_meta.get('totalValidators') != new_meta.get('totalValidators') or
-                    original_meta.get('activeValidators') != new_meta.get('activeValidators') or
-                    original_meta.get('delinquentValidators') != new_meta.get('delinquentValidators') or
-                    abs(original_meta.get('totalStake', 0) - new_meta.get('totalStake', 0)) > 1000):
-                    return True
-        
-        # Check for changes in validator count
-        original_validators = original_data.get('validators', [])
-        new_validators = new_data.get('validators', [])
-        
-        if len(original_validators) != len(new_validators):
-            return True
-            
-        # Check for changes in performance metrics
-        original_performance = original_data.get('performance', {})
-        new_performance = new_data.get('performance', {})
-        
-        # If skip rate or performance score changed significantly
-        if (abs(original_performance.get('averageSkipRate', 0) - new_performance.get('averageSkipRate', 0)) > 2 or
-            abs(original_performance.get('averagePerformanceScore', 0) - new_performance.get('averagePerformanceScore', 0)) > 2):
-            return True
-            
-        # Check for changes in delinquent status (important!)
-        original_delinquent = {v['identityPubkey']: v['delinquent'] for v in original_validators}
-        new_delinquent = {v['identityPubkey']: v['delinquent'] for v in new_validators}
-        
-        if original_delinquent != new_delinquent:
-            return True
-            
-        # Check for changes in commission (important for stakers)
-        original_commission = {v['identityPubkey']: v['commission'] for v in original_validators}
-        new_commission = {v['identityPubkey']: v['commission'] for v in new_validators}
-        
-        if original_commission != new_commission:
-            return True
-            
-        # Check for any validator changes that would be visible to users
-        # (name, website, details, icon)
-        for new_validator in new_validators:
-            identity = new_validator['identityPubkey']
-            # Find matching validator in original
-            original_validator = next((v for v in original_validators if v['identityPubkey'] == identity), None)
-            
-            if original_validator:
-                if (original_validator.get('name') != new_validator.get('name') or
-                    original_validator.get('website') != new_validator.get('website') or
-                    original_validator.get('details') != new_validator.get('details') or
-                    original_validator.get('iconUrl') != new_validator.get('iconUrl')):
-                    return True
-            else:
-                # New validator not in original
-                return True
-                
-        # If we reach here, no significant changes
-        return False
-    except Exception as e:
-        logger.warning(f"Error comparing files: {e}")
-        # If there's an error, assume there are changes to be safe
-        return True
 
-def parse_args():
-    """Parse command line arguments."""
-    parser = argparse.ArgumentParser(description="Fetch comprehensive validator information from X1 Mainnet")
+def block_fields(identity: str, production: Optional[Dict]) -> Dict:
+    """Block production fields. Rates are percentages from 0 to 100."""
+    if production is None:
+        return dict.fromkeys(BLOCK_FIELDS, UNKNOWN)
+    # The RPC leaves out validators that had no leader slots: a real 0, but
+    # with nothing to work out a rate from.
+    leader_slots, blocks = production["byIdentity"].get(identity, (0, 0))
+    return {
+        "totalSlots": production["lastSlot"] - production["firstSlot"] + 1,
+        "leaderSlots": leader_slots,
+        "blocksProduced": blocks,
+        "skippedSlots": leader_slots - blocks,
+        "skipRate": (leader_slots - blocks) / leader_slots * 100 if leader_slots else UNKNOWN,
+        "blockProductionRate": blocks / leader_slots * 100 if leader_slots else UNKNOWN,
+    }
+
+
+def performance_score(skip_rate: float, delinquent: bool) -> float:
+    """100, less 20 for not voting and 0.8 for each percent of slots skipped."""
+    score = 100 - (20 if delinquent else 0)
+    if skip_rate != UNKNOWN:
+        score -= skip_rate * 0.8
+    return max(0, score)
+
+
+def build_validator(vote: Dict, delinquent: bool, epoch: int, slot: Optional[int], total_stake: int,
+                    info: Optional[Dict], node: Optional[Dict], production: Optional[Dict]) -> Dict:
+    """Combine everything known about one validator into its published record."""
+    identity = vote["nodePubkey"]
+    node = node or {}
+    ip, gossip_port = split_address(node.get("gossip"))
+    # Current X1 nodes take transactions over QUIC only and leave `tpu` empty.
+    tpu_port = split_address(node.get("tpu") or node.get("tpuQuic"))[1]
+    # [epoch, credits, credits before that epoch]. 0 if none this epoch.
+    credits, previous_credits = next((c[1:] for c in vote["epochCredits"] if c[0] == epoch), (0, 0))
+    # A last vote of 0 means the validator has never voted.
+    slots_behind = max(0, slot - vote["lastVote"]) if slot and vote["lastVote"] else UNKNOWN
+
+    return {
+        "identityPubkey": identity,
+        "votePubkey": vote["votePubkey"],
+        "name": f"Validator {identity[:8]}",
+        "website": "",
+        "details": "",
+        "iconUrl": "",
+        "keybaseUsername": "",
+        "commission": vote["commission"],
+        "activatedStake": vote["activatedStake"],
+        "stakePercent": vote["activatedStake"] / total_stake * 100 if total_stake else 0,
+        "lastVote": vote["lastVote"],
+        "rootSlot": UNKNOWN if vote["rootSlot"] is None else vote["rootSlot"],
+        "credits": credits,
+        "epochCredits": credits - previous_credits,
+        "version": node.get("version") or "unknown",
+        "delinquent": delinquent,
+        "skipRate": UNKNOWN,  # Set below; listed here to keep the field order.
+        "ipAddress": "",  # Withheld on purpose: git history would keep it forever.
+        "ipAddressCensored": censor_ip(ip),
+        "gossipPort": gossip_port,
+        "tpuPort": tpu_port,
+        "rpcPort": split_address(node.get("rpc"))[1],
+        "slotsBehind": slots_behind,
+        "timeBehindSeconds": slots_behind * SECONDS_PER_SLOT if slots_behind != UNKNOWN else UNKNOWN,
+        "featureSet": node.get("featureSet") or 0,
+        "shredVersion": node.get("shredVersion") or 0,
+        **block_fields(identity, production),
+        "upcomingLeaderSlots": UNKNOWN,  # Not collected.
+        "performanceScore": UNKNOWN,  # Set once the skip rate is final.
+        "uptimePercent": 0 if delinquent else 100,
+        **(info or {}),
+    }
+
+
+def unknown_fields(validator: Dict) -> List[str]:
+    return [
+        name for name, value in validator.items()
+        if value == UNKNOWN
+        or (name == "version" and value == "unknown")
+        or (name in ("ipAddressCensored", "gossipPort", "tpuPort", "rpcPort", "featureSet", "shredVersion")
+            and not value)
+    ]
+
+
+def average_known(values: List[float]) -> float:
+    known = [value for value in values if value != UNKNOWN]
+    return sum(known) / len(known) if known else UNKNOWN
+
+
+def collect(previous: Dict) -> Dict:
+    """Fetch everything and build the document, keeping the previous values of
+    any source that fails. Raises if the validator list can't be trusted."""
+    # The epoch comes before the votes: if a new one starts in between, the old
+    # epoch's credits are still in each vote account's history.
+    epoch_info = rpc_call("getEpochInfo", [CONFIRMED])
+    votes = rpc_call("getVoteAccounts", [CONFIRMED])
+    if not votes["current"]:
+        raise RuntimeError("getVoteAccounts returned no voting validators")
+    accounts = [(vote, False) for vote in votes["current"]] + [(vote, True) for vote in votes["delinquent"]]
+    listed = {vote["votePubkey"] for vote, _ in accounts}
+    if not feed.is_plausible("Validator list", feed.covered(previous["validators"], "votePubkey"), listed):
+        raise RuntimeError("the validator list is suspect")
+    highest_vote = max(vote["lastVote"] for vote, _ in accounts)
+    if not is_recent(epoch_info["absoluteSlot"], highest_vote):
+        raise RuntimeError(f"the epoch reply is out of date: {epoch_info}")  # Credits depend on it
+
+    slot = try_source("Current slot", lambda: get_current_slot(highest_vote), None)
+    info = try_source("Validator info", get_validator_info, {})
+    nodes = try_source("Node list", get_nodes, {})
+    production = try_source("Block production", lambda: get_block_production(epoch_info), None)
+
+    count = len(accounts)
+    total_stake = sum(vote["activatedStake"] for vote, _ in accounts)
+    validators = [
+        build_validator(vote, delinquent, epoch_info["epoch"], slot, total_stake,
+                        info.get(vote["nodePubkey"]), nodes.get(vote["nodePubkey"]), production)
+        for vote, delinquent in accounts
+    ]
+    validators.sort(key=lambda v: v["activatedStake"], reverse=True)
+
+    now = datetime.now(timezone.utc).isoformat()
+    sources = {}
+
+    def settle(source: str, fresh: bool, fields: List[str]) -> None:
+        if not fresh:
+            feed.keep_previous(validators, previous, fields)
+        sources[source] = feed.source_status(previous, source, fresh, now)
+
+    for source, marker, fields in [("validatorInfo", "infoAddress", INFO_FIELDS), ("nodes", "featureSet", NODE_FIELDS)]:
+        before = feed.covered(previous["validators"], marker) & listed
+        settle(source, feed.is_plausible(source, before, feed.covered(validators, marker)), fields)
+    settle("slot", slot is not None, SLOT_FIELDS)
+    settle("selfStake", False, SELF_STAKE_FIELDS)  # merge_selfstake.py runs next and replaces these if it can.
+    if production:
+        settle("blockProduction", True, BLOCK_FIELDS)
+        sources["blockProduction"].update(firstSlot=production["firstSlot"], lastSlot=production["lastSlot"])
+    elif "blockProduction" in previous["metadata"].get("sources", {}):
+        settle("blockProduction", False, BLOCK_FIELDS)
+    else:  # Older files have placeholder zeros here, which aren't worth keeping.
+        sources["blockProduction"] = {"stale": True, "lastUpdated": ""}
+
+    for validator in validators:
+        validator["performanceScore"] = performance_score(validator["skipRate"], validator["delinquent"])
+        validator["unknownFields"] = unknown_fields(validator)
+
+    data = {
+        "validators": validators,
+        "metadata": {
+            "lastUpdated": now,
+            "network": "X1 Mainnet",
+            "rpcUrl": RPC_URL,
+            "totalValidators": count,
+            "activeValidators": len(votes["current"]),
+            "delinquentValidators": len(votes["delinquent"]),
+            "totalStake": total_stake,
+            "totalStakeSOL": total_stake / 1e9,
+            "averageCommission": sum(v["commission"] for v in validators) / count,
+            "averageStake": total_stake / count,
+            "averageStakeSOL": total_stake / count / 1e9,
+            "dataCollectionTime": now,
+            "currentSlot": slot or previous["metadata"].get("currentSlot", UNKNOWN),
+            "epoch": epoch_info["epoch"],
+            "sources": sources,
+            "withheldFields": ["ipAddress"],
+        },
+        "performance": {
+            "averageSkipRate": average_known([v["skipRate"] for v in validators]),
+            "averageBlockProductionRate": average_known([v["blockProductionRate"] for v in validators]),
+            "averagePerformanceScore": sum(v["performanceScore"] for v in validators) / count,
+            # Kept for existing readers. It came from `solana ping`, which sends
+            # real transactions, so it must not be collected here.
+            "clusterStats": {},
+        },
+    }
+    if "selfStake" in previous["metadata"]:
+        data["metadata"]["selfStake"] = previous["metadata"]["selfStake"]
+    return data
+
+
+def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Fetch X1 mainnet validator data over read-only RPC")
     parser.add_argument('--rpc-url', default=RPC_URL, help=f"RPC URL to connect to (default: {RPC_URL})")
-    parser.add_argument('--max-workers', type=int, default=MAX_WORKERS, help=f"Maximum number of worker threads (default: {MAX_WORKERS})")
-    parser.add_argument('--output-dir', default=OUTPUT_DIR, help=f"Directory to save output files (default: {OUTPUT_DIR})")
-    parser.add_argument('--no-cache', action='store_true', help="Disable result caching")
-    parser.add_argument('--timeout', type=int, default=30, help="Command timeout in seconds (default: 30)")
-    parser.add_argument('--force', action='store_true', help="Force update even if no changes")
-    parser.add_argument('--fast', action='store_true', help="Skip detailed tower statistics for faster execution")
-    return parser.parse_args()
+    parser.add_argument('--output-dir', default=OUTPUT_DIR, help=f"Directory to save validators.json in (default: {OUTPUT_DIR})")
+    # The workflow still passes this. There is nothing slow left to skip.
+    parser.add_argument('--fast', action='store_true', help=argparse.SUPPRESS)
+    return parser.parse_args(argv)
 
-def main() -> int:
-    """Main function to fetch and save comprehensive validator data.
-    Returns exit code (0 for success, non-zero for errors)."""
-    
-    # Parse command line arguments if not in GitHub Actions
-    if not IN_GITHUB_ACTIONS:
-        args = parse_args()
-        global RPC_URL, MAX_WORKERS, OUTPUT_DIR
-        RPC_URL = args.rpc_url
-        MAX_WORKERS = args.max_workers
-        OUTPUT_DIR = args.output_dir
-    
-    logger.info("Starting comprehensive validator data collection for X1 Mainnet...")
-    
-    # Check if Solana CLI is available
+
+def main(argv: Optional[List[str]] = None) -> int:
+    global RPC_URL
+    args = parse_args(argv)
+    RPC_URL = args.rpc_url
+
     try:
-        # Simple check to see if solana CLI is installed
-        subprocess.run(["solana", "--version"], capture_output=True, text=True, check=True)
-    except FileNotFoundError:
-        logger.error("Solana CLI not found. If on Windows, please run this script in WSL where Solana is installed.")
-        logger.error("WSL installation guide: https://docs.solana.com/cli/install-solana-cli-tools")
-        logger.error("To run in WSL: 'wsl -d Ubuntu-20.04' then navigate to this directory and run the script")
-        return 1
-    
-    try:
-        output_file = os.path.join(OUTPUT_DIR, 'validators.json')
-        previous = feed.load(output_file)
-
-        # Step 1: Get validator info
-        logger.info("Fetching validator info...")
-        validator_info = get_validator_info()
-        logger.info(f"Found {len(validator_info)} validators with info")
-        
-        # Step 2: Get extended validator data
-        logger.info("Fetching extended validator data...")
-        validators_extended = get_validators_extended()
-        logger.info(f"Found {len(validators_extended)} validators with extended data")
-        if not feed.is_plausible("Validator list", feed.covered(previous['validators'], 'votePubkey'),
-                                 {v['voteAccountPubkey'] for v in validators_extended.values()}):
-            raise RuntimeError("the validator list is suspect")
-        
-        # Step 3: Get gossip nodes (includes IP addresses)
-        logger.info("Fetching gossip node information...")
-        gossip_nodes = get_gossip_nodes()
-        logger.info(f"Found {len(gossip_nodes)} gossip nodes")
-        
-        # Step 4: Get block production statistics
-        logger.info("Fetching block production statistics...")
-        block_production = get_block_production()
-        logger.info(f"Found block production data for {len(block_production.get('validators', {}))} validators")
-        
-        # Step 5: Skip leader schedule to save space
-        logger.info("Skipping leader schedule fetch to save space")
-        leader_schedule = {}
-        
-        # Step 6: Merge all data
-        logger.info("Merging all validator data...")
-        validators = merge_all_data(
-            validator_info,
-            validators_extended,
-            gossip_nodes,
-            block_production,
-            leader_schedule
-        )
-        
-        # Step 7: Keep the previous values of any source that failed or fell short
-        now = datetime.now(timezone.utc).isoformat()
-        sources = {}
-        listed = {v['votePubkey'] for v in validators}
-        for source, marker, fields in [
-            ('validatorInfo', 'infoAddress', INFO_FIELDS),
-            ('nodes', 'featureSet', NODE_FIELDS),
-        ]:
-            fresh = feed.is_plausible(source, feed.covered(previous['validators'], marker) & listed,
-                                      feed.covered(validators, marker))
-            if not fresh:
-                feed.keep_previous(validators, previous, fields)
-            sources[source] = feed.source_status(previous, source, fresh, now)
-
-        current_slot = get_current_slot(max(v['lastVote'] for v in validators))
-        if current_slot:
-            fast = not IN_GITHUB_ACTIONS and args.fast
-            get_validator_tower_stats(validators, current_slot, skip_details=fast)
-        else:
-            feed.keep_previous(validators, previous, SLOT_FIELDS)
-        sources['slot'] = feed.source_status(previous, 'slot', bool(current_slot), now)
-
-        # merge_selfstake.py runs next and replaces these if it can.
-        feed.keep_previous(validators, previous, SELF_STAKE_FIELDS)
-        sources['selfStake'] = feed.source_status(previous, 'selfStake', False, now)
-        
-        # Step 8: Calculate aggregate statistics
-        total_stake = sum(v['activatedStake'] for v in validators)
-        active_validators = [v for v in validators if not v.get('delinquent', False)]
-        delinquent_validators = [v for v in validators if v.get('delinquent', False)]
-        
-        # Prepare output
-        output_data = {
-            'validators': validators,
-            'metadata': {
-                'lastUpdated': now,
-                'network': 'X1 Mainnet',
-                'rpcUrl': RPC_URL,
-                'totalValidators': len(validators),
-                'activeValidators': len(active_validators),
-                'delinquentValidators': len(delinquent_validators),
-                'totalStake': total_stake,
-                'totalStakeSOL': total_stake / 1e9 if total_stake > 0 else 0,
-                'averageCommission': sum(v['commission'] for v in validators) / len(validators) if validators else 0,
-                'averageStake': total_stake / len(validators) if validators else 0,
-                'averageStakeSOL': (total_stake / len(validators) / 1e9) if validators else 0,
-                'dataCollectionTime': now,
-                'currentSlot': current_slot or previous['metadata'].get('currentSlot', 0),
-                'sources': sources
-            },
-            'performance': {
-                'averageSkipRate': sum(v['skipRate'] for v in validators) / len(validators) if validators else 0,
-                'averageBlockProductionRate': sum(v['blockProductionRate'] for v in validators) / len(validators) if validators else 0,
-                'averagePerformanceScore': sum(v['performanceScore'] for v in validators) / len(validators) if validators else 0,
-                # Kept for existing readers. It came from `solana ping`, which
-                # sends real transactions, so it must not be collected here.
-                'clusterStats': {}
-            }
-        }
-        
-        if 'selfStake' in previous['metadata']:
-            output_data['metadata']['selfStake'] = previous['metadata']['selfStake']
-
-        # Ensure output directory exists
-        os.makedirs(OUTPUT_DIR, exist_ok=True)
-        
-        feed.write(output_file, output_data)
-            
-        logger.info(f"Successfully saved validator data to {output_file}")
-        logger.info(f"Total validators: {len(validators)}")
-        logger.info(f"Active validators: {len(active_validators)}")
-        logger.info(f"Delinquent validators: {len(delinquent_validators)}")
-        logger.info(f"Total stake: {total_stake / 1e9:.2f} SOL")
-                    
+        output_file = os.path.join(args.output_dir, 'validators.json')
+        data = collect(feed.load(output_file))
+        os.makedirs(args.output_dir, exist_ok=True)
+        feed.write(output_file, data)
     except Exception as e:
-        logger.error(f"Fatal error: {e}")
+        logger.error(f"Nothing published, the last good file is unchanged: {e!r}")
         return 1
-        
+
+    meta = data["metadata"]
+    logger.info(f"Saved {output_file}: {meta['totalValidators']} validators, "
+                f"{meta['delinquentValidators']} delinquent, epoch {meta['epoch']}, slot {meta['currentSlot']}")
     return 0
 
+
 if __name__ == "__main__":
-    # Try to import backoff; provide warning if not available
-    try:
-        import backoff
-    except ImportError:
-        logger.warning("The 'backoff' package is not installed. The script will continue without retry functionality.")
-        logger.warning("To install, create a virtual environment with: python3 -m venv .venv")
-        logger.warning("Then activate with: source .venv/bin/activate (Linux/Mac) or .venv\\Scripts\\activate (Windows)")
-        logger.warning("Then install with: pip install backoff")
-        
-        # Create a minimal backoff decorator that does nothing
-        def backoff_decorator(*args, **kwargs):
-            def decorator(func):
-                return func
-            return decorator
-        
-        # Create a mock backoff module with the necessary functionality
-        class MockBackoff:
-            def on_exception(*args, **kwargs):
-                return backoff_decorator
-            
-            def expo(*args, **kwargs):
-                return None
-        
-        # Use the mock backoff
-        backoff = MockBackoff()
-        
     sys.exit(main())
